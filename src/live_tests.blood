@@ -30,11 +30,17 @@ priv fn percent_encode(s: str) -> str {
     out
 }
 
+// CDP_NO_SANDBOX=1 adds --no-sandbox for hosts such as Ubuntu 24.04 CI runners, where AppArmor
+// blocks the unprivileged user namespaces Chrome's sandbox needs.
+priv fn live_options() -> LaunchOptions needs { std.sys.Env } {
+    LaunchOptions { no_sandbox: std.sys.Env.var("CDP_NO_SANDBOX") is .Some(_) }
+}
+
 // Runs only with CDP_LIVE=1 because it launches a real Chromium-based browser.
 test "live: launch, navigate, type, click, read, screenshot and pdf" {
     provide { cdp.Host } {
         if std.sys.Env.var("CDP_LIVE") is .None { return }
-        let b = Browser.launch(LaunchOptions {})?
+        let b = Browser.launch(live_options())?
         defer live_close(move b)
         assert b.owns_process()
 
