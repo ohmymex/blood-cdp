@@ -71,6 +71,46 @@ test "live: launch, navigate, type, click, read, screenshot and pdf" {
     }
 }
 
+// Runs only with CDP_LIVE=1 because it launches a real Chromium-based browser.
+test "live: network events, extra headers, blocked urls and cookie lifecycle" {
+    provide { cdp.Host } {
+        if std.sys.Env.var("CDP_LIVE") is .None { return }
+        let b = Browser.launch(live_options())?
+        defer live_close(move b)
+        let page = b.new_page()?
+
+        b.enable_network(page)?
+        let headers: Vec<HttpHeader> = [HttpHeader { name: "X-Blood-Cdp", value: "1" }]
+        b.set_extra_headers(page, headers)?
+        let blocked: Vec<str> = ["*.invalid-blocked"]
+        b.block_urls(page, blocked)?
+        b.block_urls(page, [])?
+
+        let url = "data:text/html;charset=utf-8,${percent_encode("<title>net</title><p>ok</p>")}"
+        let _ = b.goto(page, url)?
+        let resp = b.wait_response(page, "data:text/html", 5_000u64)?
+        assert resp.status == 200u64
+        let _ = b.wait_loading_finished(page, resp.request_id, 5_000u64)?
+        let body = b.response_body(page, resp.request_id)?
+        assert body.text()?.contains("<title>net</title>")
+
+        let cookie_url = "https://blood-cdp.invalid/"
+        b.set_cookie(page, Cookie { name: "sid", value: "abc", path: "/", secure: true }, cookie_url)?
+        b.set_cookie(page, Cookie { name: "theme", value: "dark", path: "/", secure: true }, cookie_url)?
+        let before = parse_cookies(b.call_page(page, "Network.getAllCookies", "{}")?)?
+        assert before.len() == 2u64
+        b.delete_cookie(page, DeleteCookieOptions { name: "sid", url: .Some(cookie_url) })?
+        let after_del = parse_cookies(b.call_page(page, "Network.getAllCookies", "{}")?)?
+        assert after_del.len() == 1u64
+        assert after_del[0].name == "theme"
+        b.clear_cookies(page)?
+        let after_clear = parse_cookies(b.call_page(page, "Network.getAllCookies", "{}")?)?
+        assert after_clear.len() == 0u64
+
+        b.close_page(page)?
+    }
+}
+
 // Runs only with CDP_ENDPOINT=host:port pointing at a browser started with
 // --remote-debugging-port. Closing must leave that external browser running.
 test "live: connect_endpoint attaches to a running browser without owning it" {

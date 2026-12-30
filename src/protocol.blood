@@ -184,6 +184,11 @@ pub fn jstr(c: std.json.Cursor, key: str) -> str fails { Error } {
     v
 }
 
+/// Optional unsigned integer under `key`.
+pub fn jopt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { Error } {
+    try { c.opt_u64(key)? } catch { e => fail json_bad(key, e) }
+}
+
 /// Optional number under `key` as `f64`.
 pub fn jopt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { Error } {
     try { c.opt_f64(key)? } catch { e => fail json_bad(key, e) }

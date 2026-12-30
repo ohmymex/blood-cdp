@@ -1,0 +1,174 @@
+namespace cdp
+
+priv fn net_close(move b: Browser) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Fs,
+} {
+    let res = try Browser.close(move b)
+    assert res.is_ok()
+}
+
+priv fn net_mock() -> MockTransport {
+    let m = MockTransport.new()
+    m.on_method("Target.createTarget", "{\"targetId\":\"T1\"}")
+    m.on_method("Target.attachToTarget", "{\"sessionId\":\"S1\"}")
+    m.on_method("Page.enable", "{}")
+    m.on_method("Runtime.enable", "{}")
+    m
+}
+
+test "parse_network_response decodes fields, headers and case-insensitive lookup" {
+    let raw = "{\"requestId\":\"R1\",\"loaderId\":\"L1\",\"timestamp\":12.5,\"type\":\"XHR\",\"response\":{\"url\":\"https://api.example.com/v1/prices\",\"status\":200,\"statusText\":\"OK\",\"mimeType\":\"application/json\",\"fromDiskCache\":true,\"fromServiceWorker\":false,\"headers\":{\"Content-Type\":\"application/json; charset=utf-8\",\"X-Quoted\":\"a\\\"b\",\"X-Num\":42}}}"
+    let r = parse_network_response(raw)?
+    assert r.request_id == "R1"
+    assert r.loader_id == .Some("L1")
+    assert r.resource_type == "XHR"
+    assert r.url == "https://api.example.com/v1/prices"
+    assert r.status == 200u64
+    assert r.status_text == "OK"
+    assert r.mime_type == "application/json"
+    assert r.from_disk_cache
+    assert !r.from_service_worker
+    assert r.timestamp == 12.5
+    assert r.header("content-type") == .Some("application/json; charset=utf-8")
+    assert r.header("X-QUOTED") == .Some("a\"b")
+    assert r.header("x-num") == .Some("42")
+    assert r.header("missing") is .None
+
+    let minimal = parse_network_response("{\"requestId\":\"R2\",\"response\":{\"url\":\"https://example.com/\"}}")?
+    assert minimal.status == 0u64
+    assert minimal.headers.len() == 0u64
+    assert minimal.loader_id is .None
+
+    let bad: Result<NetworkResponse, Error> = try parse_network_response("{\"requestId\":\"R3\"}")
+    assert bad is .Err(Error.Json { .. })
+}
+
+test "response body handles plain text, base64 text, binary and malformed payloads" {
+    let plain = parse_response_body("{\"body\":\"{\\\"ok\\\":true}\",\"base64Encoded\":false}")?
+    assert !plain.base64_encoded
+    assert plain.text()? == "{\"ok\":true}"
+    assert plain.bytes()?.len() == 11u64
+
+    let b64_text = parse_response_body("{\"body\":\"aGVsbG8=\",\"base64Encoded\":true}")?
+    assert b64_text.base64_encoded
+    assert b64_text.text()? == "hello"
+
+    let b64_bin = parse_response_body("{\"body\":\"iVBORw0KGgo=\",\"base64Encoded\":true}")?
+    let bin = b64_bin.bytes()?
+    assert bin.len() == 8u64
+    assert bin[0] == 0x89u8
+
+    let non_utf8 = parse_response_body("{\"body\":\"/w==\",\"base64Encoded\":true}")?
+    let bad_utf8: Result<str, Error> = try non_utf8.text()
+    assert bad_utf8 is .Err(Error.Json { .. })
+
+    let bad_b64 = parse_response_body("{\"body\":\"!!!\",\"base64Encoded\":true}")?
+    let bad_bytes: Result<Vec<u8>, Error> = try bad_b64.bytes()
+    assert bad_bytes is .Err(Error.InvalidBase64 { .. })
+}
+
+test "wait_response skips non-matching responses and keeps them buffered" {
+    provide { std.sys.Host } {
+        let m = net_mock()
+        m.push_incoming("{\"method\":\"Network.responseReceived\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"R1\",\"response\":{\"url\":\"https://cdn.example.com/app.js\",\"status\":200}}}")
+        m.push_incoming("{\"method\":\"Network.responseReceived\",\"sessionId\":\"S2\",\"params\":{\"requestId\":\"ROTHER\",\"response\":{\"url\":\"https://api.example.com/prices\",\"status\":200}}}")
+        m.push_incoming("{\"method\":\"Network.responseReceived\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"R2\",\"response\":{\"url\":\"https://api.example.com/prices\",\"status\":201}}}")
+        let b = Browser.attach(Client.mock(move m))
+        defer net_close(move b)
+        let page = b.new_page()?
+
+        let hit = b.wait_response(page, "/prices", 500u64)?
+        assert hit.request_id == "R2"
+        assert hit.status == 201u64
+        // The app.js event on S1 and the event on S2 stay buffered.
+        assert b.client.buffered_events() == 2u64
+
+        let rest = b.drain_responses(page)?
+        assert rest.len() == 1u64
+        assert rest[0].request_id == "R1"
+        assert b.client.buffered_events() == 1u64
+    }
+}
+
+test "wait_loading_finished correlates requestId and fails fast on loadingFailed" {
+    provide { std.sys.Host } {
+        let m = net_mock()
+        m.push_incoming("{\"method\":\"Network.loadingFinished\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"R_OTHER\",\"encodedDataLength\":10}}")
+        m.push_incoming("{\"method\":\"Network.loadingFinished\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"R_OK\",\"encodedDataLength\":512}}")
+        m.push_incoming("{\"method\":\"Network.loadingFailed\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"R_FAIL\",\"errorText\":\"net::ERR_ABORTED\"}}")
+        let b = Browser.attach(Client.mock(move m))
+        defer net_close(move b)
+        let page = b.new_page()?
+
+        let size = b.wait_loading_finished(page, "R_OK", 500u64)?
+        assert size == 512.0
+        assert b.client.buffered_events() == 2u64
+
+        let failed: Result<f64, Error> = try b.wait_loading_finished(page, "R_FAIL", 500u64)
+        match failed {
+            .Err(Error.Transport { msg }) => {
+                assert msg.contains("R_FAIL")
+                assert msg.contains("net::ERR_ABORTED")
+            }
+            _ => assert false,
+        }
+        assert b.client.buffered_events() == 1u64
+
+        let empty: Result<f64, Error> = try b.wait_loading_finished(page, "", 500u64)
+        assert empty is .Err(Error.InvalidArgument { .. })
+    }
+}
+
+test "response_body, headers, block_urls and cookie helpers encode commands and validate input" {
+    provide { std.sys.Host } {
+        let m = net_mock()
+        m.on_method("Network.getResponseBody", "{\"body\":\"ok\",\"base64Encoded\":false}")
+        m.on_method("Network.setExtraHTTPHeaders", "{}")
+        m.on_method("Network.setBlockedURLs", "{}")
+        m.on_method("Network.deleteCookies", "{}")
+        m.on_method("Network.clearBrowserCookies", "{}")
+        let b = Browser.attach(Client.mock(move m))
+        defer net_close(move b)
+        let page = b.new_page()?
+
+        let body = b.response_body(page, "R1")?
+        assert body.text()? == "ok"
+
+        let headers: Vec<HttpHeader> = [
+            HttpHeader { name: "X-Token", value: "a\"b" },
+            HttpHeader { name: "Accept-Language", value: "id-ID" },
+        ]
+        b.set_extra_headers(page, headers)?
+        let bad_hdr: Vec<HttpHeader> = [HttpHeader { name: "  ", value: "x" }]
+        let hdr_err: Result<(), Error> = try b.set_extra_headers(page, bad_hdr)
+        assert hdr_err is .Err(Error.InvalidArgument { .. })
+
+        let patterns: Vec<str> = ["*.png", "*.woff2"]
+        b.block_urls(page, patterns)?
+        b.block_urls(page, [])?
+
+        b.delete_cookie(page, DeleteCookieOptions { name: "sid", url: .Some("https://example.com/"), path: .Some("/") })?
+        let missing_scope: Result<(), Error> = try b.delete_cookie(page, DeleteCookieOptions { name: "sid" })
+        assert missing_scope is .Err(Error.InvalidArgument { .. })
+        let empty_name: Result<(), Error> = try b.delete_cookie(page, DeleteCookieOptions { name: "", url: .Some("https://example.com/") })
+        assert empty_name is .Err(Error.InvalidArgument { .. })
+
+        b.clear_cookies(page)?
+
+        let empty_req: Result<ResponseBody, Error> = try b.response_body(page, "")
+        assert empty_req is .Err(Error.InvalidArgument { .. })
+
+        let sent = b.client.sent_frames()
+        assert sent[4] == "{\"id\":5,\"method\":\"Network.getResponseBody\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"R1\"}}"
+        assert sent[5] == "{\"id\":6,\"method\":\"Network.setExtraHTTPHeaders\",\"sessionId\":\"S1\",\"params\":{\"headers\":{\"X-Token\":\"a\\\"b\",\"Accept-Language\":\"id-ID\"}}}"
+        assert sent[6] == "{\"id\":7,\"method\":\"Network.setBlockedURLs\",\"sessionId\":\"S1\",\"params\":{\"urls\":[\"*.png\",\"*.woff2\"]}}"
+        assert sent[7] == "{\"id\":8,\"method\":\"Network.setBlockedURLs\",\"sessionId\":\"S1\",\"params\":{\"urls\":[]}}"
+        assert sent[8] == "{\"id\":9,\"method\":\"Network.deleteCookies\",\"sessionId\":\"S1\",\"params\":{\"name\":\"sid\",\"url\":\"https://example.com/\",\"path\":\"/\"}}"
+        assert sent[9] == "{\"id\":10,\"method\":\"Network.clearBrowserCookies\",\"sessionId\":\"S1\",\"params\":{}}"
+    }
+}

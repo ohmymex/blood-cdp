@@ -180,6 +180,30 @@ pub fn Client.take_event(mut c: Client, method: str, session_id: Option<str>) ->
     }
 }
 
+/// Removes and returns the oldest buffered event matching `method` (`""` matches any method) and
+/// `session_id` for which `pred` returns `true`.
+pub fn Client.take_event_matching(
+    mut c: Client,
+    method: str,
+    session_id: Option<str>,
+    pred: (CdpEvent) -> bool fails E,
+) -> Option<CdpEvent> fails E {
+    let found: Option<u64> = .None
+    for i in 0..c.events.len() {
+        let method_ok = method.is_empty() || c.events[i].method == method
+        if method_ok && session_matches(session_id, c.events[i].session_id) {
+            if pred(c.events[i])? {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    match found {
+        .Some(i) => c.events.try_remove(i),
+        .None => .None,
+    }
+}
+
 /// Removes and returns every buffered event matching `method` (`""` matches any method) and
 /// `session_id`, oldest first.
 pub fn Client.drain_events(mut c: Client, method: str, session_id: Option<str>) -> Vec<CdpEvent> {
@@ -203,18 +227,25 @@ pub fn Client.discard_events(mut c: Client, method: str, session_id: Option<str>
     c.drain_events(method, session_id).len()
 }
 
-/// Waits up to `timeout_ms` for an event named `method` on `session_id`, checking the buffer
-/// first and buffering any other events that arrive meanwhile.
-pub fn Client.wait_event(mut c: Client, method: str, session_id: Option<str>, timeout_ms: u64) -> CdpEvent needs {
+/// Waits up to `timeout_ms` for an event matching `method` (`""` matches any method),
+/// `session_id`, and `pred`, checking the buffer first and buffering non-matching events that
+/// arrive meanwhile.
+pub fn Client.wait_event_matching(
+    mut c: Client,
+    method: str,
+    session_id: Option<str>,
+    timeout_ms: u64,
+    pred: (CdpEvent) -> bool fails E,
+) -> CdpEvent needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
-} fails { Error } {
-    if c.take_event(method, session_id) is .Some(ev) {
+} fails { Error, E } {
+    if c.take_event_matching(method, session_id, pred)? is .Some(ev) {
         return ev
     }
-    let what = "event $method"
+    let what = if method.is_empty() { "matching event" } else { "event $method" }
     let deadline = deadline_after(timeout_ms)
     loop {
         let rem = remaining_ms(deadline)
@@ -226,13 +257,25 @@ pub fn Client.wait_event(mut c: Client, method: str, session_id: Option<str>, ti
         match move msg {
             .Response(_) => continue,
             .Event(ev) => {
-                if ev.method == method && session_matches(session_id, ev.session_id) {
+                let method_ok = method.is_empty() || ev.method == method
+                if method_ok && session_matches(session_id, ev.session_id) && pred(ev)? {
                     return ev
                 }
                 c.buffer_event(move ev)
             }
         }
     }
+}
+
+/// Waits up to `timeout_ms` for an event named `method` on `session_id`, checking the buffer
+/// first and buffering any other events that arrive meanwhile.
+pub fn Client.wait_event(mut c: Client, method: str, session_id: Option<str>, timeout_ms: u64) -> CdpEvent needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    c.wait_event_matching(method, session_id, timeout_ms) { _ => true }?
 }
 
 /// Reads and buffers incoming events for up to `timeout_ms`, returning how many arrived.
