@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      BLOOD_VERSION: "0.0.26"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain and packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+            sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain
+        run: |
+          blood --version
+          clang --version | head -n 1
+
+      - name: Check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Offline tests
+        run: blood test
+
+      - name: Live browser tests
+        env:
+          CDP_LIVE: "1"
+          # Ubuntu 24.04 blocks the user namespaces Chrome's sandbox needs.
+          CDP_NO_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: blood test --timeout 180
+
+      - name: Build and run the example
+        env:
+          CDP_NO_SANDBOX: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          blood build cdp_scrape.main -o ./examples/scrape/demo
+          ./examples/scrape/demo "data:text/html,%3Ctitle%3Eci%3C%2Ftitle%3E%3Ch1%3Eok%3C%2Fh1%3E" "$RUNNER_TEMP/shot.png"
+          test -s "$RUNNER_TEMP/shot.png"

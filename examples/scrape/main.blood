@@ -42,7 +42,9 @@ pub fn main() -> u8 {
         let url = if args.len() > 0u64 { args[0].clone() } else { "https://example.com/" }
         let out_path = if args.len() > 1u64 { args[1].clone() } else { "screenshot.png" }
 
-        let launched = try cdp.Browser.launch(cdp.LaunchOptions {})
+        // CDP_NO_SANDBOX=1 is for hosts where Chrome's sandbox cannot start, such as CI containers.
+        let opts = cdp.LaunchOptions { no_sandbox: std.sys.Env.var("CDP_NO_SANDBOX") is .Some(_) }
+        let launched = try cdp.Browser.launch(opts)
         let b = match move launched {
             .Ok(b) => b,
             .Err(e) => {

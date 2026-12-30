@@ -1,0 +1,55 @@
+name: Bug report
+description: Something in blood-cdp does not work as documented.
+labels: [bug]
+body:
+  - type: input
+    id: blood-version
+    attributes:
+      label: Blood version
+      description: Output of `blood --version`.
+      placeholder: blood 0.0.26 (#26b18274, store vintage #33f2e756)
+    validations:
+      required: true
+  - type: input
+    id: cdp-version
+    attributes:
+      label: blood-cdp version or commit
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      description: The `product` field from `b.version()`, or the browser's About page.
+      placeholder: Chrome/159.0.8154.113
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and architecture
+      placeholder: macOS 15 arm64
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code that triggers it
+      description: The smallest program or test that shows the problem.
+      render: blood
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the full `e.describe()` text of any `cdp.Error`.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true

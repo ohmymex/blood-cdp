@@ -14,7 +14,8 @@ fn readme_run(mut b: cdp.Browser) needs {
 test "readme quick start" {
     provide { cdp.Host } {
         if std.sys.Env.var("CDP_LIVE") is .None { return }
-        let launched = try cdp.Browser.launch(cdp.LaunchOptions {})
+        let opts = cdp.LaunchOptions { no_sandbox: std.sys.Env.var("CDP_NO_SANDBOX") is .Some(_) }
+        let launched = try cdp.Browser.launch(opts)
         let b = match move launched {
             .Ok(b) => b,
             .Err(e) => {

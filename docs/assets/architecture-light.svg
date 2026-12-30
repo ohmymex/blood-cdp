@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360" role="img" aria-labelledby="title desc">
+  <title id="title">How blood-cdp drives Chrome</title>
+  <desc id="desc">A Blood program calls cdp.Browser methods. cdp.Client sends JSON-RPC commands over one WebSocket to Chrome, which runs in its own process group with one flat session per page. Launch spawns Chrome with a temporary profile and waits for DevToolsActivePort; close reaps or kills the process group and removes the profile.</desc>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#59636e"/>
+    </marker>
+    <marker id="head-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#b0122d"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 14px; font-variant-ligatures: none; }
+    .t { fill: #1f2328; }
+    .m { fill: #59636e; font-size: 13px; }
+    .a { fill: #b0122d; font-size: 13px; font-weight: 600; }
+    .h { fill: #59636e; font-size: 13px; }
+    .box { fill: #f6f8fa; stroke: #d1d9e0; stroke-width: 1; }
+    .tab { fill: none; stroke: #d1d9e0; stroke-width: 1; }
+  </style>
+  <rect x="24" y="24" width="240" height="196" rx="8" class="box"/>
+  <text x="40" y="52" class="h">your Blood program</text>
+  <text x="40" y="84" class="t">Browser.launch(opts)</text>
+  <text x="40" y="106" class="t">b.new_page()</text>
+  <text x="40" y="128" class="t">b.goto(page, url)</text>
+  <text x="40" y="150" class="t">b.click(page, "#go")</text>
+  <text x="40" y="172" class="t">b.screenshot(page, ..)</text>
+  <text x="40" y="194" class="t">Browser.close(move b)</text>
+  <line x1="268" y1="122" x2="306" y2="122" stroke="#59636e" stroke-width="1.5" marker-end="url(#head)"/>
+  <rect x="312" y="24" width="240" height="196" rx="8" class="box"/>
+  <text x="328" y="52" class="a">cdp.Client</text>
+  <text x="328" y="84" class="t">matches replies by id</text>
+  <text x="328" y="106" class="t">buffers events</text>
+  <text x="328" y="126" class="m">(4,096 cap, oldest dropped)</text>
+  <text x="328" y="152" class="t">one session per page</text>
+  <text x="328" y="174" class="t">30 s default timeout</text>
+  <text x="328" y="196" class="m">per command</text>
+  <line x1="558" y1="122" x2="690" y2="122" stroke="#b0122d" stroke-width="2.5" marker-start="url(#head-accent)" marker-end="url(#head-accent)"/>
+  <text x="624" y="110" class="a" text-anchor="middle">one WebSocket</text>
+  <text x="624" y="142" class="m" text-anchor="middle">JSON-RPC</text>
+  <line x1="624" y1="152" x2="624" y2="228" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3 3"/>
+  <text x="624" y="246" class="m" text-anchor="middle">ws://127.0.0.1:&lt;port&gt;/devtools/browser/&lt;id&gt;</text>
+  <rect x="696" y="24" width="240" height="196" rx="8" class="box"/>
+  <text x="712" y="52" class="h">Chrome, own process group</text>
+  <rect x="712" y="68" width="208" height="34" rx="5" class="tab"/>
+  <text x="726" y="90" class="t">page   sessionId S1</text>
+  <rect x="712" y="110" width="208" height="34" rx="5" class="tab"/>
+  <text x="726" y="132" class="t">page   sessionId S2</text>
+  <text x="712" y="178" class="m">--remote-debugging-port=0</text>
+  <text x="712" y="198" class="m">--headless=new</text>
+  <line x1="24" y1="276" x2="936" y2="276" stroke="#d1d9e0" stroke-width="1"/>
+  <text x="24" y="308" class="a">launch</text>
+  <text x="104" y="308" class="t">spawn with --user-data-dir=$TMPDIR/cdp-blood-&lt;hex&gt;  →  wait for DevToolsActivePort  →  connect</text>
+  <text x="24" y="340" class="a">close</text>
+  <text x="104" y="340" class="t">Browser.close  →  reap, or kill the group after 5 s  →  remove the profile</text>
+</svg>
