@@ -1,0 +1,211 @@
+namespace cdp
+
+/// Decoded `Page.javascriptDialogOpening` event payload (`alert`, `confirm`, `prompt`, or
+/// `beforeunload`).
+@derive(Eq, Show)
+pub struct Dialog {
+    pub kind: str,
+    pub message: str,
+    pub url: str = "",
+    pub default_prompt: Option<str> = .None,
+    pub has_browser_handler: bool = false,
+}
+
+/// Decoded `Runtime.consoleAPICalled` event payload.
+@derive(Eq, Show)
+pub struct ConsoleMessage {
+    pub kind: str,
+    pub args: Vec<str> = [],
+    pub text: str = "",
+    pub timestamp: f64 = 0.0,
+}
+
+/// Decoded `Runtime.exceptionThrown` event payload (uncaught page errors and rejected promises).
+@derive(Eq, Show)
+pub struct PageError {
+    pub text: str,
+    pub description: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub line: u64 = 0u64,
+    pub column: u64 = 0u64,
+    pub timestamp: f64 = 0.0,
+}
+
+/// Download policy passed to `Browser.setDownloadBehavior`.
+@derive(Eq, Show, Copy)
+pub enum DownloadBehavior {
+    Deny,
+    Allow,
+    AllowAndName,
+    Default,
+}
+
+pub fn DownloadBehavior.name(d: DownloadBehavior) -> str {
+    match d {
+        .Deny => "deny",
+        .Allow => "allow",
+        .AllowAndName => "allowAndName",
+        .Default => "default",
+    }
+}
+
+priv fn format_remote_arg(c: std.json.Cursor) -> str fails { Error } {
+    if jopt_field(c, "value")? is .Some(vc) {
+        let kind = try { vc.kind()? } catch {
+            e => fail Error.Json { msg: "console arg value: ${e.format()}" }
+        }
+        return match kind {
+            .Str => try { vc.as_str()? } catch {
+                e => fail Error.Json { msg: "console arg value: ${e.format()}" }
+            },
+            _ => json_cursor_raw_str(vc)?,
+        }
+    }
+    if jopt_str(c, "description")? is .Some(desc) {
+        return desc
+    }
+    if jopt_str(c, "unserializableValue")? is .Some(raw_val) {
+        return raw_val
+    }
+    (jopt_str(c, "type")?) ?? ""
+}
+
+/// Parses the `params` JSON of a `Page.javascriptDialogOpening` event.
+pub fn parse_dialog(params_json: str) -> Dialog fails { Error } {
+    let root = std.json.Cursor.new(params_json)
+    Dialog {
+        kind: (jopt_str(root, "type")?) ?? "",
+        message: (jopt_str(root, "message")?) ?? "",
+        url: (jopt_str(root, "url")?) ?? "",
+        default_prompt: jopt_str(root, "defaultPrompt")?,
+        has_browser_handler: (jopt_bool(root, "hasBrowserHandler")?) ?? false,
+    }
+}
+
+/// Parses the `params` JSON of a `Runtime.consoleAPICalled` event.
+pub fn parse_console_message(params_json: str) -> ConsoleMessage fails { Error } {
+    let root = std.json.Cursor.new(params_json)
+    let args: Vec<str> = []
+    if jopt_field(root, "args")? is .Some(arr) {
+        let it = arr
+        loop {
+            let el_opt = try { it.next_elem()? } catch {
+                e => fail Error.Json { msg: "console args[]: ${e.format()}" }
+            }
+            let .Some(el) = el_opt else { break }
+            args.push(format_remote_arg(el)?)
+        }
+    }
+    let text = ""
+    for i in 0..args.len() {
+        if i > 0u64 { text.push(" ") }
+        text.push(args[i])
+    }
+    ConsoleMessage {
+        kind: (jopt_str(root, "type")?) ?? "",
+        args,
+        text,
+        timestamp: (jopt_f64(root, "timestamp")?) ?? 0.0,
+    }
+}
+
+/// Parses the `params` JSON of a `Runtime.exceptionThrown` event.
+pub fn parse_page_error(params_json: str) -> PageError fails { Error } {
+    let root = std.json.Cursor.new(params_json)
+    let details = jfield(root, "exceptionDetails")?
+    let description: Option<str> = match jopt_field(details, "exception")? {
+        .Some(exc) => jopt_str(exc, "description")?,
+        .None => .None,
+    }
+    PageError {
+        text: (jopt_str(details, "text")?) ?? "Uncaught",
+        description,
+        url: jopt_str(details, "url")?,
+        line: (jopt_u64(details, "lineNumber")?) ?? 0u64,
+        column: (jopt_u64(details, "columnNumber")?) ?? 0u64,
+        timestamp: (jopt_f64(root, "timestamp")?) ?? 0.0,
+    }
+}
+
+/// Waits up to `timeout_ms` for a `Page.javascriptDialogOpening` event on `page`.
+///
+/// Trigger dialogs asynchronously (for example via `click` or `setTimeout(() => alert('hi'), 0)`),
+/// because calling `alert()` directly inside `evaluate` blocks the reply until `handle_dialog`
+/// runs.
+pub fn Browser.wait_dialog(mut b: Browser, page: Page, timeout_ms: u64) -> Dialog needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let ev = b.client.wait_event("Page.javascriptDialogOpening", page.session(), timeout_ms)?
+    parse_dialog(ev.params_json)?
+}
+
+/// Accepts or dismisses the active JavaScript dialog on `page`.
+pub fn Browser.handle_dialog(mut b: Browser, page: Page, accept: bool, prompt_text: Option<str>) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let accept_s = if accept { "true" } else { "false" }
+    let params = "{\"accept\":$accept_s"
+    if prompt_text is .Some(t) {
+        params.push(",\"promptText\":${json_quote(t)}")
+    }
+    params.push("}")
+    let _ = b.client.call("Page.handleJavaScriptDialog", params, page.session())?
+}
+
+/// Drains and parses every buffered `Runtime.consoleAPICalled` event for `page`, oldest first.
+pub fn Browser.drain_console(mut b: Browser, page: Page) -> Vec<ConsoleMessage> fails { Error } {
+    let events = b.client.drain_events("Runtime.consoleAPICalled", page.session())
+    let out: Vec<ConsoleMessage> = []
+    for ev in events {
+        out.push(parse_console_message(ev.params_json)?)
+    }
+    out
+}
+
+/// Drains and parses every buffered `Runtime.exceptionThrown` event for `page`, oldest first.
+pub fn Browser.drain_page_errors(mut b: Browser, page: Page) -> Vec<PageError> fails { Error } {
+    let events = b.client.drain_events("Runtime.exceptionThrown", page.session())
+    let out: Vec<PageError> = []
+    for ev in events {
+        out.push(parse_page_error(ev.params_json)?)
+    }
+    out
+}
+
+/// Configures browser-wide download handling via `Browser.setDownloadBehavior`.
+/// `Allow` and `AllowAndName` require a non-empty `download_path`.
+pub fn Browser.set_download_behavior(
+    mut b: Browser,
+    behavior: DownloadBehavior,
+    download_path: Option<str>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let needs_path = behavior == .Allow || behavior == .AllowAndName
+    if needs_path {
+        let missing = match download_path {
+            .Some(p) => p.trim().is_empty(),
+            .None => true,
+        }
+        if missing {
+            fail Error.InvalidArgument { msg: "download behavior ${behavior.name()} requires download_path" }
+        }
+    }
+    let params = "{\"behavior\":${json_quote(behavior.name())},\"eventsEnabled\":true"
+    if download_path is .Some(p) {
+        if !p.is_empty() {
+            params.push(",\"downloadPath\":${json_quote(p)}")
+        }
+    }
+    params.push("}")
+    let _ = b.client.call("Browser.setDownloadBehavior", params, .None)?
+}
