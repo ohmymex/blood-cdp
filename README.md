@@ -40,10 +40,12 @@ fn run(mut b: cdp.Browser) needs {
 Requires Blood `0.0.26` and a Chromium-based browser.
 
 ```sh
-blood pkg add github:ohmymex/blood-cdp@v0.1.0
+blood pkg add github:ohmymex/blood-cdp@v0.1.0 --name cdp
 ```
 
-The repository is private for now, so fetching it needs Git credentials with access to it (for example `gh auth setup-git`).
+`--name cdp` is required because Blood derives the package name from the repository name, and `blood-cdp` is not a valid package name.
+
+The repository is private for now. Blood fetches Git dependencies over `https://` only, so an SSH key is not enough: set up an HTTPS credential helper that can read the repository, for example `gh auth setup-git`.
 
 `blood pkg add` prints the `Grant` lines your manifest needs for `cdp`'s transitive `http` dependencies. Paste them into `package.blood` (or `workspace.blood`), then run `blood pkg lock`.
 
