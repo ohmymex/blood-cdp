@@ -111,6 +111,47 @@ test "live: network events, extra headers, blocked urls and cookie lifecycle" {
     }
 }
 
+// Runs only with CDP_LIVE=1 because it launches a real Chromium-based browser.
+test "live: console messages, uncaught errors, dialogs and download behavior" {
+    provide { cdp.Host } {
+        if std.sys.Env.var("CDP_LIVE") is .None { return }
+        let b = Browser.launch(live_options())?
+        defer live_close(move b)
+        let page = b.new_page()?
+
+        b.set_download_behavior(.Deny, .None)?
+        let html = "<title>rt</title><script>console.log('hello-blood', 7); setTimeout(() => { throw new Error('boom-blood'); }, 0);</script>"
+        let _ = b.goto(page, "data:text/html;charset=utf-8,${percent_encode(html)}")?
+        let _ = b.client.poll_events(250u64)?
+
+        let logs = b.drain_console(page)?
+        let saw_log = false
+        for m in logs {
+            if m.text == "hello-blood 7" { saw_log = true }
+        }
+        assert saw_log
+
+        let errs = b.drain_page_errors(page)?
+        let saw_err = false
+        for e in errs {
+            if e.description is .Some(d) {
+                if d.contains("boom-blood") { saw_err = true }
+            }
+        }
+        assert saw_err
+
+        let _ = b.evaluate(page, "setTimeout(() => { window.__ans = prompt('name?', 'guest'); }, 0)")?
+        let dlg = b.wait_dialog(page, 5_000u64)?
+        assert dlg.kind == "prompt"
+        assert dlg.message == "name?"
+        b.handle_dialog(page, true, .Some("ohmymex"))?
+        let _ = b.client.poll_events(100u64)?
+        assert b.evaluate_str(page, "window.__ans")? == "ohmymex"
+
+        b.close_page(page)?
+    }
+}
+
 // Runs only with CDP_ENDPOINT=host:port pointing at a browser started with
 // --remote-debugging-port. Closing must leave that external browser running.
 test "live: connect_endpoint attaches to a running browser without owning it" {
