@@ -47,7 +47,7 @@ fn run(mut b: cdp.Browser) needs {
 Requires Blood `0.0.26` and a Chromium-based browser.
 
 ```sh
-blood pkg add github:ohmymex/blood-cdp@v0.1.0 --name cdp
+blood pkg add github:ohmymex/blood-cdp@v0.2.0 --name cdp
 ```
 
 `--name cdp` is required because Blood derives the package name from the repository name, and `blood-cdp` is not a valid package name.
@@ -72,20 +72,26 @@ Provide `cdp.Host` (std host layers plus DNS lookup) once at your program root o
 | `b.evaluate_str` / `evaluate_bool` / `evaluate_f64` | Same, decoded |
 | `b.title` / `b.url` / `b.content` | Document title, current URL, rendered HTML |
 | `b.wait_for_selector(page, css, timeout_ms)` | Polls inside the page until the selector matches |
+| `b.wait_for_url(page, substr, timeout_ms)` / `b.wait_for_function(page, js, timeout_ms)` | Polls `location.href` or a JS expression (sync or async) inside the page |
+| `b.add_init_script(page, js)` / `b.remove_init_script(page, id)` | Runs JavaScript on every new document before page scripts |
 | `b.text_of` / `b.texts_of` / `b.attribute` | Reads `innerText` or an attribute |
-| `b.click(page, css)` | Scrolls the element into view and sends trusted mouse events at its center |
-| `b.type_text(page, css, text)` / `b.press_key(page, "Enter")` | Focuses and inserts text; sends key down and up |
+| `b.click(page, css)` / `b.hover(page, css)` / `b.scroll_into_view(page, css)` | Scrolls the element into view and sends trusted mouse events |
+| `b.type_text(page, css, text)` / `b.press_key(page, "Enter")` / `b.select_option(page, css, value)` | Focuses and inserts text; sends key down and up; selects `<option>` with `input`/`change` events |
 | `b.screenshot` / `b.save_screenshot` | PNG, JPEG, or WebP; `full_page: true` clips to the full content size |
 | `b.pdf` / `b.save_pdf` | `Page.printToPDF` (headless only) |
 | `b.set_viewport` / `b.set_user_agent` | Device metrics and user agent overrides |
-| `b.cookies` / `b.set_cookie` | `Network.getCookies` and `Network.setCookie` |
+| `b.enable_network` / `b.wait_response` / `b.wait_loading_finished` / `b.response_body` | Captures `Network.responseReceived`, waits for completion, and decodes text or Base64 bodies |
+| `b.drain_responses` / `b.set_extra_headers` / `b.block_urls` | Drains buffered responses, sends extra headers, and blocks URL wildcard patterns |
+| `b.cookies` / `b.set_cookie` / `b.delete_cookie` / `b.clear_cookies` | Cookie inspection, creation, deletion, and clearing |
+| `b.wait_dialog` / `b.handle_dialog` | Handles `alert`, `confirm`, `prompt`, and `beforeunload` dialogs |
+| `b.drain_console` / `b.drain_page_errors` / `b.set_download_behavior` | Collects `console` calls and uncaught JS errors; configures download behavior |
 | `b.call(method, params_json)` / `b.call_page(page, method, params_json)` | Any CDP method not wrapped above |
 
 Lower level, `b.client` is a `cdp.Client`:
 
 - `call` / `call_with_timeout` send one command and return the raw `result` JSON.
 - Every event that arrives while waiting is buffered (default cap 4,096, oldest dropped first; `dropped_events` counts them).
-- `wait_event(method, session, timeout_ms)`, `take_event`, `drain_events`, and `poll_events` read that buffer. Use them to collect `Network.*` traffic after `b.enable_network(page)` or console output from `Runtime.consoleAPICalled`.
+- `wait_event(method, session, timeout_ms)`, `wait_event_matching`, `take_event`, `take_event_matching`, `drain_events`, and `poll_events` read that buffer. Use them to collect `Network.*` traffic after `b.enable_network(page)` or console output from `Runtime.consoleAPICalled`.
 
 Errors are one enum, `cdp.Error`: `Protocol` carries the CDP method, code, and message; `JsException` carries the thrown text; `Timeout` names what it waited for. `e.describe()` renders any of them as one line.
 
@@ -125,8 +131,8 @@ Also available: `on_method_once`, `on_method_error`, `on_method_with_event` (for
 ## Development
 
 ```sh
-blood check && blood lint && blood test     # 32 tests; 29 run offline
-CDP_LIVE=1 blood test                       # also runs the 2 tests that launch a real browser
+blood check && blood lint && blood test     # 44 tests; 38 run offline
+CDP_LIVE=1 blood test                       # also runs the 5 tests that launch a real browser
 CDP_ENDPOINT=127.0.0.1:9222 blood test src/live_tests.blood -k connect_endpoint
 blood build cdp_scrape.main -o ./examples/scrape/demo
 ./examples/scrape/demo https://example.com/ shot.png
@@ -147,7 +153,7 @@ On Linux hosts where Chrome's sandbox cannot start (Ubuntu 24.04 CI runners, man
 ## Limitations
 
 - Chromium-based browsers only. Firefox's WebDriver BiDi is a different protocol.
-- No helpers yet for request interception (`Fetch` domain), downloads, file uploads, or iframe sessions; use `b.call_page` for those.
+- No helpers yet for request interception (`Fetch` domain), file uploads, `BrowserContext` isolation, or iframe sessions; use `b.call_page` for those.
 - Run locally on macOS (arm64) with Chrome 159. CI is set up for `ubuntu-24.04` (x86-64) and `macos-15`. Windows is untested.
 - Blood's TLS stack is pre-alpha and unaudited. Local `ws://127.0.0.1` connections from `launch` do not use it; `wss://` endpoints and `connect_endpoint` over `https://` do.
 

@@ -243,3 +243,76 @@ test "version decodes camelCase fields" {
         assert v.js_version == "13.1"
     }
 }
+
+test "wait_for_url, wait_for_function and init script helpers handle success and error cases" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"found\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"timeout\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"ok\":true,\"value\":\"ready\"}}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"ok\":false}}}")
+        m.on_method("Page.addScriptToEvaluateOnNewDocument", "{\"identifier\":\"1\"}")
+        m.on_method("Page.removeScriptToEvaluateOnNewDocument", "{}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        let empty_url: Result<(), Error> = try b.wait_for_url(page, "", 100u64)
+        assert empty_url is .Err(Error.InvalidArgument { .. })
+        b.wait_for_url(page, "/done", 500u64)?
+        let url_slow: Result<(), Error> = try b.wait_for_url(page, "/never", 500u64)
+        assert url_slow is .Err(Error.Timeout { .. })
+
+        let empty_fn: Result<str, Error> = try b.wait_for_function(page, "  ", 100u64)
+        assert empty_fn is .Err(Error.InvalidArgument { .. })
+        assert b.wait_for_function(page, "window.__ready", 500u64)? == "\"ready\""
+        let fn_slow: Result<str, Error> = try b.wait_for_function(page, "false", 500u64)
+        assert fn_slow is .Err(Error.Timeout { .. })
+
+        let empty_src: Result<str, Error> = try b.add_init_script(page, "")
+        assert empty_src is .Err(Error.InvalidArgument { .. })
+        let id = b.add_init_script(page, "window.__init = 1")?
+        assert id == "1"
+        b.remove_init_script(page, id)?
+        let empty_id: Result<(), Error> = try b.remove_init_script(page, "")
+        assert empty_id is .Err(Error.InvalidArgument { .. })
+
+        let sent = b.client.sent_frames()
+        assert sent[8] == "{\"id\":9,\"method\":\"Page.addScriptToEvaluateOnNewDocument\",\"sessionId\":\"S1\",\"params\":{\"source\":\"window.__init = 1\"}}"
+        assert sent[9] == "{\"id\":10,\"method\":\"Page.removeScriptToEvaluateOnNewDocument\",\"sessionId\":\"S1\",\"params\":{\"identifier\":\"1\"}}"
+    }
+}
+
+test "hover, scroll_into_view and select_option map DOM states" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"x\":12,\"y\":34}}}")
+        m.on_method("Input.dispatchMouseEvent", "{}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"boolean\",\"value\":true}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"boolean\",\"value\":false}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"ok\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"missing\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"not_select\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"no_option\"}}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        b.hover(page, "#menu")?
+        b.scroll_into_view(page, "#footer")?
+        let missing_scroll: Result<(), Error> = try b.scroll_into_view(page, "#nope")
+        assert missing_scroll is .Err(Error.ElementNotFound { .. })
+
+        b.select_option(page, "#country", "ID")?
+        let sel_missing: Result<(), Error> = try b.select_option(page, "#nope", "ID")
+        assert sel_missing is .Err(Error.ElementNotFound { .. })
+        let sel_bad_el: Result<(), Error> = try b.select_option(page, "div", "ID")
+        assert sel_bad_el is .Err(Error.InvalidArgument { .. })
+        let sel_bad_opt: Result<(), Error> = try b.select_option(page, "#country", "XX")
+        assert sel_bad_opt is .Err(Error.InvalidArgument { .. })
+
+        let sent = b.client.sent_frames()
+        assert count_containing(sent, "Input.dispatchMouseEvent") == 1u64
+        assert sent[5] == "{\"id\":6,\"method\":\"Input.dispatchMouseEvent\",\"sessionId\":\"S1\",\"params\":{\"type\":\"mouseMoved\",\"x\":12.0,\"y\":34.0}}"
+    }
+}
