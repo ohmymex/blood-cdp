@@ -1,0 +1,90 @@
+namespace cdp
+
+test "parse_devtools_active_port builds the loopback WebSocket URL" {
+    let url = parse_devtools_active_port("9222\n/devtools/browser/abc-123\n")
+    assert url == .Some("ws://127.0.0.1:9222/devtools/browser/abc-123")
+    assert parse_devtools_active_port("") is .None
+    assert parse_devtools_active_port("9222") is .None
+    assert parse_devtools_active_port("abc\n/devtools/browser/x") is .None
+    assert parse_devtools_active_port("0\n/devtools/browser/x") is .None
+    assert parse_devtools_active_port("70000\n/devtools/browser/x") is .None
+    assert parse_devtools_active_port("9222\n/json/version") is .None
+}
+
+test "build_browser_args sets profile, headless, sandbox and extra switches" {
+    let opts = LaunchOptions { no_sandbox: true, extra_args: ["--lang=id-ID"] }
+    let args = build_browser_args(opts, "/tmp/p1")
+    assert args.contains("--remote-debugging-port=0")
+    assert args.contains("--user-data-dir=/tmp/p1")
+    assert args.contains("--headless=new")
+    assert args.contains("--no-sandbox")
+    assert args.contains("--lang=id-ID")
+    assert args.contains("--window-size=1280,800")
+    assert args[args.len() - 1u64] == "about:blank"
+
+    let headed = build_browser_args(LaunchOptions { headless: false }, "/tmp/p2")
+    assert !headed.contains("--headless=new")
+    assert !headed.contains("--no-sandbox")
+}
+
+test "hex_encode and key_definition" {
+    let bytes: Vec<u8> = [0x00u8, 0xabu8, 0xffu8]
+    assert hex_encode(bytes) == "00abff"
+
+    if key_definition("Enter") is .Some(k) {
+        assert k.key_code == 13u64
+        assert k.text == "\r"
+    } else {
+        assert false
+    }
+    if key_definition("a") is .Some(k) {
+        assert k.code == "KeyA"
+        assert k.key_code == 65u64
+        assert k.text == "a"
+    } else {
+        assert false
+    }
+    if key_definition("5") is .Some(k) {
+        assert k.code == "Digit5"
+        assert k.key_code == 53u64
+    } else {
+        assert false
+    }
+    assert key_definition("NotAKey") is .None
+}
+
+test "find_browser rejects a missing explicit path" {
+    provide { std.sys.Host } {
+        let res: Result<str, Error> = try find_browser(.Some("/definitely/not/a/browser"))
+        match res {
+            .Err(Error.ChromeNotFound { searched }) => assert searched == "/definitely/not/a/browser",
+            _ => assert false,
+        }
+    }
+}
+
+test "launch fails fast when the browser exits during startup and removes its profile" {
+    provide { cdp.Host } {
+        let exe = "/usr/bin/false"
+        let exists: Option<bool> = try std.sys.Fs.exists(exe)
+        if exists != .Some(true) { return }
+        let profile = make_profile_dir()?
+        let started = std.sys.Clock.now()
+        let res: Result<Browser, Error> = try Browser.launch(LaunchOptions {
+            executable: .Some(exe),
+            user_data_dir: .Some(profile.clone()),
+            startup_timeout_ms: 10_000u64,
+        })
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+        match move res {
+            .Ok(b) => {
+                let _closed = try Browser.close(move b)
+                assert false
+            }
+            .Err(Error.LaunchFailed { msg }) => assert msg.contains("exited during startup"),
+            .Err(_) => assert false,
+        }
+        assert elapsed_ms < 5_000u64
+        assert remove_profile_dir(profile) is .None
+    }
+}

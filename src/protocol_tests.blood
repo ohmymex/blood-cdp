@@ -1,0 +1,97 @@
+namespace cdp
+
+test "encode_cdp_request orders id, method, sessionId and params" {
+    let f = encode_cdp_request(7u64, "Page.navigate", "{\"url\":\"https://a.b\"}", .Some("S1"))
+    assert f == "{\"id\":7,\"method\":\"Page.navigate\",\"sessionId\":\"S1\",\"params\":{\"url\":\"https://a.b\"}}"
+    let g = encode_cdp_request(1u64, "Browser.getVersion", "", .None)
+    assert g == "{\"id\":1,\"method\":\"Browser.getVersion\"}"
+    let h = encode_cdp_request(2u64, "Page.enable", "  ", .Some(""))
+    assert h == "{\"id\":2,\"method\":\"Page.enable\"}"
+}
+
+test "json_quote escapes quotes, backslashes and newlines" {
+    assert json_quote("a\"b") == "\"a\\\"b\""
+    assert json_quote("c:\\x") == "\"c:\\\\x\""
+    assert json_quote("l1\nl2") == "\"l1\\nl2\""
+}
+
+test "decode_cdp_message splits responses, errors and events" {
+    let r = decode_cdp_message("{\"id\":3,\"result\":{\"frameId\":\"F\"},\"sessionId\":\"S\"}")?
+    if r is .Response(resp) {
+        assert resp.id == 3u64
+        assert resp.result_json == "{\"frameId\":\"F\"}"
+        let sid = resp.session_id.clone()
+        assert sid == .Some("S")
+        assert resp.error is .None
+    } else {
+        assert false
+    }
+
+    let e = decode_cdp_message("{\"id\":4,\"error\":{\"code\":-32000,\"message\":\"No target\"}}")?
+    if e is .Response(resp) {
+        if resp.error is .Some(err) {
+            assert err.code == -32000i64
+            assert err.message == "No target"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    let ev = decode_cdp_message("{\"method\":\"Page.loadEventFired\",\"params\":{\"timestamp\":1.5},\"sessionId\":\"S\"}")?
+    if ev is .Event(event) {
+        assert event.method == "Page.loadEventFired"
+        assert event.params_json == "{\"timestamp\":1.5}"
+    } else {
+        assert false
+    }
+
+    let bad: Result<CdpMessage, Error> = try decode_cdp_message("{\"foo\":1}")
+    assert bad.is_err()
+}
+
+test "parse_evaluate_result returns JSON values and maps exceptions" {
+    assert parse_evaluate_result("{\"result\":{\"type\":\"string\",\"value\":\"Example\"}}")? == "\"Example\""
+    assert parse_evaluate_result("{\"result\":{\"type\":\"number\",\"value\":42}}")? == "42"
+    assert parse_evaluate_result("{\"result\":{\"type\":\"undefined\"}}")? == "null"
+    assert parse_evaluate_result("{\"result\":{\"type\":\"number\",\"unserializableValue\":\"NaN\"}}")? == "\"NaN\""
+
+    let thrown: Result<str, Error> = try parse_evaluate_result(
+        "{\"result\":{\"type\":\"object\"},\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"ReferenceError: x is not defined\"}}}",
+    )
+    match thrown {
+        .Err(Error.JsException { text, description }) => {
+            assert text == "Uncaught"
+            let d = description.clone()
+            assert d == .Some("ReferenceError: x is not defined")
+        }
+        _ => assert false,
+    }
+}
+
+test "decode_base64 decodes the PNG signature and rejects garbage" {
+    let png = decode_base64("iVBORw0KGgo=")?
+    assert png.len() == 8u64
+    assert png[0] == 0x89u8
+    assert png[1] == 'P'
+    let bad: Result<Vec<u8>, Error> = try decode_base64("***")
+    assert bad.is_err()
+}
+
+test "parse_cookies reads the Network.getCookies array" {
+    let cookies = parse_cookies(
+        "{\"cookies\":[{\"name\":\"sid\",\"value\":\"abc\",\"domain\":\"example.com\",\"path\":\"/\",\"expires\":-1,\"httpOnly\":true,\"secure\":true,\"session\":true},{\"name\":\"theme\",\"value\":\"dark\"}]}",
+    )?
+    assert cookies.len() == 2u64
+    assert cookies[0].name == "sid"
+    assert cookies[0].http_only
+    assert cookies[0].session
+    assert cookies[1].value == "dark"
+    assert cookies[1].path == "/"
+}
+
+test "Error.describe renders protocol errors with data" {
+    let e = Error.Protocol { method: "Page.navigate", code: -32000i64, message: "Cannot navigate", data: .Some("bad url") }
+    assert e.describe() == "cdp protocol error in Page.navigate (-32000): Cannot navigate [bad url]"
+}

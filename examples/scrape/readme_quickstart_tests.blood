@@ -1,0 +1,30 @@
+namespace cdp_scrape
+
+// Mirrors the quick-start snippet in README.md so it stays compilable.
+// Launches a real browser, so it only runs with CDP_LIVE=1.
+fn readme_run(mut b: cdp.Browser) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio,
+} fails { cdp.Error } {
+    let page = b.new_page()?
+    let _ = b.goto(page, "https://example.com/")?
+    std.sys.Stdio.eprintln("title: ${b.title(page)?}")
+    let _ = b.save_screenshot(page, "example.png", cdp.ScreenshotOptions { full_page: true })?
+}
+
+test "readme quick start" {
+    provide { cdp.Host } {
+        if std.sys.Env.var("CDP_LIVE") is .None { return }
+        let launched = try cdp.Browser.launch(cdp.LaunchOptions {})
+        let b = match move launched {
+            .Ok(b) => b,
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.describe())
+                assert false
+                return
+            }
+        }
+        let res = try readme_run(mut b)
+        let closed = try cdp.Browser.close(move b)
+        assert res.is_ok() && closed.is_ok()
+    }
+}

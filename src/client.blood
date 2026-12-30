@@ -1,0 +1,286 @@
+namespace cdp
+
+/// Default per-command and per-event timeout.
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+/// Default cap on buffered unsolicited events before the oldest ones are dropped.
+pub const MAX_BUFFERED_EVENTS: u64 = 4_096u64
+
+/// Low-level Chrome DevTools Protocol client over one WebSocket connection.
+///
+/// Sends JSON-RPC commands with monotonically increasing ids, correlates responses by id, and
+/// buffers every unsolicited event (bounded by `max_buffered_events`) so callers can wait for or
+/// drain them later. Uses flat sessions: page commands carry a `sessionId` on the same socket.
+/// Must be consumed by `Client.close` or `Client.abort`.
+pub struct Client {
+    priv transport: Transport,
+    priv next_id: u64,
+    priv events: Vec<CdpEvent>,
+    pub timeout_ms: u64,
+    pub max_buffered_events: u64,
+    pub dropped_events: u64,
+}
+
+pub fn Client.new(move transport: Transport) -> Client {
+    Client {
+        transport,
+        next_id: 1u64,
+        events: [],
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        max_buffered_events: MAX_BUFFERED_EVENTS,
+        dropped_events: 0u64,
+    }
+}
+
+/// Dials a CDP WebSocket endpoint such as `ws://127.0.0.1:9222/devtools/browser/<id>`.
+pub fn Client.connect(ws_url: str, opts: DialOptions) -> Client needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    Client.new(Transport.connect(ws_url, opts)?)
+}
+
+/// Builds a client over a deterministic offline `MockTransport`.
+pub fn Client.mock(move mock: MockTransport) -> Client {
+    Client.new(Transport.from_mock(move mock))
+}
+
+pub fn Client.is_open(c: Client) -> bool {
+    c.transport.is_open()
+}
+
+/// Outgoing frames recorded by a mock transport (empty for live connections).
+pub fn Client.sent_frames(c: Client) -> Vec<str> {
+    c.transport.mock_sent()
+}
+
+/// Number of unsolicited events currently buffered.
+pub fn Client.buffered_events(c: Client) -> u64 {
+    c.events.len()
+}
+
+priv fn remaining_ms(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return 0u64 }
+    let ms = (deadline_ns - now) / 1_000_000u64
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+priv fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + timeout_ms * 1_000_000u64
+}
+
+/// `.None` matches any session; `.Some(sid)` matches only events tagged with that session.
+pub fn session_matches(want: Option<str>, got: Option<str>) -> bool {
+    match want {
+        .None => true,
+        .Some(w) => match got {
+            .Some(g) => g == w,
+            .None => false,
+        },
+    }
+}
+
+priv fn Client.buffer_event(mut c: Client, move ev: CdpEvent) {
+    if c.max_buffered_events > 0u64 && c.events.len() >= c.max_buffered_events {
+        let _ = c.events.try_remove(0u64)
+        c.dropped_events += 1u64
+    }
+    c.events.push(move ev)
+}
+
+priv fn Client.recv_frame(mut c: Client, rem_ms: u64, what: str, timeout_ms: u64) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let raw_opt = try {
+        c.transport.recv_text(rem_ms)?
+    } catch {
+        Error.Timeout { .. } => fail Error.Timeout { what: what.clone(), timeout_ms },
+        e => fail e,
+    }
+    let .Some(raw) = raw_opt else {
+        fail Error.Closed { why: "connection closed while waiting for $what" }
+    }
+    raw
+}
+
+/// Sends `method` with `params_json` (a JSON object, or `""` for none) and waits up to
+/// `timeout_ms` for its response, returning the raw `result` JSON object.
+pub fn Client.call_with_timeout(
+    mut c: Client,
+    method: str,
+    params_json: str,
+    session_id: Option<str>,
+    timeout_ms: u64,
+) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let id = c.next_id
+    c.next_id += 1u64
+    let frame = encode_cdp_request(id, method, params_json, session_id)
+    let deadline = deadline_after(timeout_ms)
+    c.transport.send_text(frame, timeout_ms)?
+    loop {
+        let rem = remaining_ms(deadline)
+        if rem == 0u64 {
+            fail Error.Timeout { what: method.clone(), timeout_ms }
+        }
+        let raw = c.recv_frame(rem, method, timeout_ms)?
+        let msg = decode_cdp_message(raw)?
+        match move msg {
+            .Response(resp) => {
+                if resp.id != id { continue }
+                if resp.error is .Some(err) {
+                    fail Error.Protocol {
+                        method: method.clone(),
+                        code: err.code,
+                        message: err.message.clone(),
+                        data: err.data.clone(),
+                    }
+                }
+                return resp.result_json.clone()
+            }
+            .Event(ev) => c.buffer_event(move ev),
+        }
+    }
+}
+
+/// Sends `method` using the client's default `timeout_ms`.
+pub fn Client.call(mut c: Client, method: str, params_json: str, session_id: Option<str>) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let t = c.timeout_ms
+    c.call_with_timeout(method, params_json, session_id, t)?
+}
+
+/// Removes and returns the oldest buffered event matching `method` and `session_id`.
+pub fn Client.take_event(mut c: Client, method: str, session_id: Option<str>) -> Option<CdpEvent> {
+    let found: Option<u64> = .None
+    for i in 0..c.events.len() {
+        if c.events[i].method == method && session_matches(session_id, c.events[i].session_id) {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(i) => c.events.try_remove(i),
+        .None => .None,
+    }
+}
+
+/// Removes and returns every buffered event matching `method` (`""` matches any method) and
+/// `session_id`, oldest first.
+pub fn Client.drain_events(mut c: Client, method: str, session_id: Option<str>) -> Vec<CdpEvent> {
+    let all = std.mem.take(mut c.events)
+    let kept: Vec<CdpEvent> = []
+    let taken: Vec<CdpEvent> = []
+    for ev in all {
+        let method_ok = method.is_empty() || ev.method == method
+        if method_ok && session_matches(session_id, ev.session_id) {
+            taken.push(ev.clone())
+        } else {
+            kept.push(ev.clone())
+        }
+    }
+    c.events = kept
+    taken
+}
+
+/// Drops buffered events matching `method` and `session_id`, returning how many were removed.
+pub fn Client.discard_events(mut c: Client, method: str, session_id: Option<str>) -> u64 {
+    c.drain_events(method, session_id).len()
+}
+
+/// Waits up to `timeout_ms` for an event named `method` on `session_id`, checking the buffer
+/// first and buffering any other events that arrive meanwhile.
+pub fn Client.wait_event(mut c: Client, method: str, session_id: Option<str>, timeout_ms: u64) -> CdpEvent needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if c.take_event(method, session_id) is .Some(ev) {
+        return ev
+    }
+    let what = "event $method"
+    let deadline = deadline_after(timeout_ms)
+    loop {
+        let rem = remaining_ms(deadline)
+        if rem == 0u64 {
+            fail Error.Timeout { what, timeout_ms }
+        }
+        let raw = c.recv_frame(rem, what, timeout_ms)?
+        let msg = decode_cdp_message(raw)?
+        match move msg {
+            .Response(_) => continue,
+            .Event(ev) => {
+                if ev.method == method && session_matches(session_id, ev.session_id) {
+                    return ev
+                }
+                c.buffer_event(move ev)
+            }
+        }
+    }
+}
+
+/// Reads and buffers incoming events for up to `timeout_ms`, returning how many arrived.
+/// Useful for collecting `Network.*` or `Runtime.consoleAPICalled` traffic.
+pub fn Client.poll_events(mut c: Client, timeout_ms: u64) -> u64 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let deadline = deadline_after(timeout_ms)
+    let count: u64 = 0u64
+    loop {
+        let rem = remaining_ms(deadline)
+        if rem == 0u64 { break }
+        let raw_res = try c.transport.recv_text(rem)
+        let raw_opt = match move raw_res {
+            .Ok(v) => v,
+            .Err(Error.Timeout { .. }) => break,
+            .Err(e) => fail e,
+        }
+        let .Some(raw) = raw_opt else { break }
+        let msg = decode_cdp_message(raw)?
+        if msg is .Event(ev) {
+            c.buffer_event(ev.clone())
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Closes the WebSocket with a normal close handshake bounded by 2 seconds.
+pub fn Client.close(move c: Client) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let Client { transport, next_id: _, events: _, timeout_ms: _, max_buffered_events: _, dropped_events: _ } = move c
+    Transport.close(move transport, 2_000u64)
+}
+
+/// Drops the WebSocket immediately without a close handshake.
+pub fn Client.abort(move c: Client) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    let Client { transport, next_id: _, events: _, timeout_ms: _, max_buffered_events: _, dropped_events: _ } = move c
+    Transport.abort(move transport)
+}

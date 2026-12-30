@@ -1,0 +1,211 @@
+namespace cdp
+
+/// JSON-RPC error payload returned by Chromium for a failed CDP command.
+@derive(Eq, Show)
+pub struct CdpErrorPayload {
+    pub code: i64,
+    pub message: str,
+    pub data: Option<str> = .None,
+}
+
+/// Decoded CDP response correlated by `id` (and optional flat `sessionId`).
+@derive(Eq, Show)
+pub struct CdpResponse {
+    pub id: u64,
+    pub session_id: Option<str> = .None,
+    pub result_json: str = "{}",
+    pub error: Option<CdpErrorPayload> = .None,
+}
+
+/// Decoded unsolicited CDP event: its `method`, raw `params` JSON, and optional flat `sessionId`.
+@derive(Eq, Show)
+pub struct CdpEvent {
+    pub method: str,
+    pub session_id: Option<str> = .None,
+    pub params_json: str = "{}",
+}
+
+/// Any incoming frame on a CDP WebSocket connection.
+@derive(Eq, Show)
+pub enum CdpMessage {
+    Response(CdpResponse),
+    Event(CdpEvent),
+}
+
+/// Quotes and escapes a string as a JSON string literal.
+pub fn json_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// Extracts the raw JSON slice under `c` as an owned UTF-8 string.
+pub fn json_cursor_raw_str(c: std.json.Cursor) -> str fails { Error } {
+    let raw = try { c.raw()? } catch {
+        e => fail Error.Json { msg: e.format() }
+    }
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail Error.Json { msg: "non-UTF8 bytes in CDP JSON value" }
+    }
+}
+
+/// Encodes one CDP JSON-RPC command frame.
+/// `params_json`, when non-empty, must already be a valid JSON object string.
+pub fn encode_cdp_request(
+    id: u64,
+    method: str,
+    params_json: str,
+    session_id: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":")
+    out.push_str(json_quote(method))
+    if session_id is .Some(sid) {
+        if !sid.is_empty() {
+            out.push_str(",\"sessionId\":")
+            out.push_str(json_quote(sid))
+        }
+    }
+    let trimmed = params_json.trim()
+    if !trimmed.is_empty() && trimmed != "null" {
+        out.push_str(",\"params\":")
+        out.push_str(trimmed)
+    }
+    out.push_byte('}')
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"id\":0,\"method\":\"\"}"
+    }
+}
+
+/// Decodes one incoming JSON text frame from Chrome DevTools into either a `Response` or `Event`.
+pub fn decode_cdp_message(raw_text: str) -> CdpMessage fails { Error } {
+    let root = std.json.Cursor.new(raw_text)
+    let id_opt = try { root.opt_u64("id")? } catch {
+        e => fail Error.Json { msg: "invalid id field: ${e.format()}" }
+    }
+    let session_id = try { root.opt_str("sessionId")? } catch {
+        e => fail Error.Json { msg: "invalid sessionId field: ${e.format()}" }
+    }
+
+    if id_opt is .Some(id) {
+        let err_field = try { root.opt_field("error")? } catch {
+            e => fail Error.Json { msg: "invalid error field: ${e.format()}" }
+        }
+        let err_payload: Option<CdpErrorPayload> = match err_field {
+            .Some(ec) => {
+                let code = try { ec.i64_or("code", -32000i64)? } catch {
+                    e => fail Error.Json { msg: "invalid error.code: ${e.format()}" }
+                }
+                let message = try { ec.str_or("message", "unknown CDP error")? } catch {
+                    e => fail Error.Json { msg: "invalid error.message: ${e.format()}" }
+                }
+                let data = try { ec.opt_str("data")? } catch {
+                    e => fail Error.Json { msg: "invalid error.data: ${e.format()}" }
+                }
+                .Some(CdpErrorPayload { code, message, data })
+            }
+            .None => .None,
+        }
+        let res_field = try { root.opt_field("result")? } catch {
+            e => fail Error.Json { msg: "invalid result field: ${e.format()}" }
+        }
+        let result_json = match res_field {
+            .Some(rc) => json_cursor_raw_str(rc)?,
+            .None => "{}",
+        }
+        return .Response(CdpResponse {
+            id,
+            session_id,
+            result_json,
+            error: err_payload,
+        })
+    }
+
+    let method_opt = try { root.opt_str("method")? } catch {
+        e => fail Error.Json { msg: "invalid method field: ${e.format()}" }
+    }
+    let .Some(method) = method_opt else {
+        fail Error.Json { msg: "CDP message missing both 'id' and 'method'" }
+    }
+    let params_field = try { root.opt_field("params")? } catch {
+        e => fail Error.Json { msg: "invalid params field: ${e.format()}" }
+    }
+    let params_json = match params_field {
+        .Some(pc) => json_cursor_raw_str(pc)?,
+        .None => "{}",
+    }
+    .Event(CdpEvent {
+        method,
+        session_id,
+        params_json,
+    })
+}
+
+/// Decodes a JSON payload string directly into a `@derive(std.Json)` struct.
+pub fn decode_json<T: std.Json>(raw: str) -> T fails { Error } {
+    try {
+        std.json.decode<T>(raw)?
+    } catch {
+        e => fail Error.Json { msg: e.format() }
+    }
+}
+
+priv fn json_bad(key: str, e: std.json.Bad) -> Error {
+    Error.Json { msg: "field '$key': ${e.format()}" }
+}
+
+/// Optional nested object or value under `key`, mapping JSON faults to `Error.Json`.
+pub fn jopt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { Error } {
+    try { c.opt_field(key)? } catch { e => fail json_bad(key, e) }
+}
+
+/// Required nested value under `key`.
+pub fn jfield(c: std.json.Cursor, key: str) -> std.json.Cursor fails { Error } {
+    let .Some(v) = jopt_field(c, key)? else {
+        fail Error.Json { msg: "missing field '$key'" }
+    }
+    v
+}
+
+/// Optional string under `key`.
+pub fn jopt_str(c: std.json.Cursor, key: str) -> Option<str> fails { Error } {
+    try { c.opt_str(key)? } catch { e => fail json_bad(key, e) }
+}
+
+/// Required string under `key`.
+pub fn jstr(c: std.json.Cursor, key: str) -> str fails { Error } {
+    let .Some(v) = jopt_str(c, key)? else {
+        fail Error.Json { msg: "missing string field '$key'" }
+    }
+    v
+}
+
+/// Optional number under `key` as `f64`.
+pub fn jopt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { Error } {
+    try { c.opt_f64(key)? } catch { e => fail json_bad(key, e) }
+}
+
+/// Optional boolean under `key`.
+pub fn jopt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { Error } {
+    try { c.opt_bool(key)? } catch { e => fail json_bad(key, e) }
+}
+
+/// Decodes standard Base64 (CDP binary payloads such as screenshots and PDFs).
+pub fn decode_base64(data: str) -> Vec<u8> fails { Error } {
+    let raw: [u8] = data
+    try {
+        std.enc.base64_decode_vec(raw, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidBase64 { msg: "malformed base64 (${data.len()} chars)" }
+    }
+}
+
+/// Formats an `f64` as a JSON number, mapping non-finite values to `0`.
+pub fn json_f64(v: f64) -> str {
+    if !v.is_finite() { return "0" }
+    "$v"
+}

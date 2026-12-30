@@ -1,0 +1,65 @@
+namespace cdp_scrape
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+    } catch {
+        e => std.sys.Stdio.eprintln("cdp_scrape: stdout: $e")
+    }
+}
+
+priv fn scrape(mut b: cdp.Browser, url: str, out_path: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { cdp.Error } {
+    let v = b.version()?
+    say("browser:  ${v.product}")
+    let page = b.new_page()?
+    b.set_viewport(page, cdp.Viewport { width: 1280u32, height: 800u32 })?
+    let nav = b.goto(page, url)?
+    say("url:      ${b.url(page)?}")
+    say("frame:    ${nav.frame_id}")
+    say("title:    ${b.title(page)?}")
+    let headings = b.texts_of(page, "h1, h2")?
+    for h in headings {
+        say("heading:  $h")
+    }
+    let links = b.evaluate_f64(page, "document.querySelectorAll('a[href]').length")?
+    say("links:    $links")
+    let html_len = b.content(page)?.len()
+    say("html:     $html_len bytes")
+    let n = b.save_screenshot(page, out_path, cdp.ScreenshotOptions { full_page: true })?
+    say("saved:    $out_path ($n bytes)")
+}
+
+pub fn main() -> u8 {
+    provide { cdp.Host } {
+        let args = std.os.args()
+        let url = if args.len() > 0u64 { args[0].clone() } else { "https://example.com/" }
+        let out_path = if args.len() > 1u64 { args[1].clone() } else { "screenshot.png" }
+
+        let launched = try cdp.Browser.launch(cdp.LaunchOptions {})
+        let b = match move launched {
+            .Ok(b) => b,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("cdp_scrape: ${e.describe()}")
+                return 1u8
+            }
+        }
+        let res = try scrape(mut b, url, out_path)
+        let closed = try cdp.Browser.close(move b)
+        if res is .Err(e) {
+            std.sys.Stdio.eprintln("cdp_scrape: ${e.describe()}")
+            return 1u8
+        }
+        if closed is .Err(e) {
+            std.sys.Stdio.eprintln("cdp_scrape: cleanup: ${e.describe()}")
+            return 1u8
+        }
+        0u8
+    }
+}

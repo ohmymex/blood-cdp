@@ -1,0 +1,874 @@
+namespace cdp
+
+/// Program-root bundle supplying every host service `cdp` needs: the std machine layers plus DNS
+/// lookup for `http`. Provide it in `main` or a test: `provide { cdp.Host } { ... }`.
+pub bundle cdp.Host = { std.sys.Host, http.DnsLookup }
+
+/// Who owns the browser process behind a `Browser`.
+pub enum ChromeProcess {
+    /// Launched by `Browser.launch`; killed and reaped by `Browser.close`.
+    Owned(std.sys.IoChild),
+    /// Attached to an existing browser; `Browser.close` only drops the connection.
+    External,
+}
+
+/// A page (tab) attached through a flat CDP session.
+@derive(Eq, Show)
+pub struct Page {
+    pub target_id: str,
+    pub session_id: str,
+}
+
+/// Session id as the optional filter `Client` methods take.
+pub fn Page.session(p: Page) -> Option<str> {
+    .Some(p.session_id.clone())
+}
+
+/// `Browser.getVersion` result.
+@derive(Eq, Show, std.Json)
+pub struct BrowserVersion {
+    @std.Json(rename_all: "camelCase") pub protocol_version: str = "",
+    pub product: str = "",
+    pub revision: str = "",
+    pub user_agent: str = "",
+    pub js_version: str = "",
+}
+
+/// Which page lifecycle event `goto` and `reload` wait for.
+@derive(Copy, Eq, Show)
+pub enum WaitUntil {
+    /// Return as soon as `Page.navigate` answers.
+    Commit,
+    /// Wait for `Page.domContentEventFired`.
+    DomContentLoaded,
+    /// Wait for `Page.loadEventFired` (default).
+    Load,
+}
+
+@derive(Copy, Eq, Show)
+pub struct NavigateOptions {
+    pub wait_until: WaitUntil = .Load,
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+}
+
+/// Result of a navigation.
+@derive(Eq, Show)
+pub struct Navigation {
+    pub frame_id: str,
+    /// `.None` for same-document navigations (for example `#anchor` changes).
+    pub loader_id: Option<str>,
+    pub url: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+pub fn ImageFormat.name(f: ImageFormat) -> str {
+    match f {
+        .Png => "png",
+        .Jpeg => "jpeg",
+        .Webp => "webp",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenshotOptions {
+    pub format: ImageFormat = .Png,
+    /// JPEG/WebP quality 0-100 (ignored for PNG).
+    pub quality: u8 = 80u8,
+    /// Capture the whole scrollable page instead of the viewport.
+    pub full_page: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PdfOptions {
+    pub landscape: bool = false,
+    pub print_background: bool = true,
+    pub scale: f64 = 1.0,
+    pub paper_width_in: f64 = 8.5,
+    pub paper_height_in: f64 = 11.0,
+    pub margin_in: f64 = 0.4,
+    pub prefer_css_page_size: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub width: u32 = 1280u32,
+    pub height: u32 = 800u32,
+    pub device_scale_factor: f64 = 1.0,
+    pub mobile: bool = false,
+}
+
+/// One browser cookie from `Network.getCookies`.
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str = "",
+    pub domain: str = "",
+    pub path: str = "/",
+    /// Seconds since the Unix epoch, `-1` for session cookies.
+    pub expires: f64 = -1.0,
+    pub http_only: bool = false,
+    pub secure: bool = false,
+    pub session: bool = false,
+}
+
+/// Key event data for `Browser.press_key`.
+@derive(Eq, Show)
+pub struct KeyDef {
+    pub key: str,
+    pub code: str,
+    pub key_code: u64,
+    pub text: str,
+}
+
+/// A connected browser: the CDP `client` plus the process and profile it owns.
+/// Must be consumed by `Browser.close`.
+pub struct Browser {
+    pub client: Client,
+    priv process: ChromeProcess,
+    priv profile_dir: str,
+    priv owns_profile: bool,
+    pub ws_url: str,
+}
+
+priv fn json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Launches a local browser with a private profile and connects to it.
+pub fn Browser.launch(opts: LaunchOptions) -> Browser needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    let exe = find_browser(opts.executable)?
+    let owns_profile = opts.user_data_dir is .None
+    let profile_dir = match opts.user_data_dir {
+        .Some(d) => d.clone(),
+        .None => make_profile_dir()?,
+    }
+    let port_file = std.path.join(profile_dir, "DevToolsActivePort")
+    if !owns_profile && file_exists(port_file) {
+        // A reused profile can hold a stale port file that points at a dead browser.
+        let removed = try std.sys.Fs.remove(port_file)
+        if removed is .Err(e) {
+            fail Error.Io { msg: "remove stale $port_file: $e" }
+        }
+    }
+
+    let log_stream: std.sys.Stream = if opts.show_browser_logs { .Inherit } else { .Null }
+    let cmd = std.sys.Command {
+        args: build_browser_args(opts, profile_dir),
+        stdout: .Null,
+        stderr: log_stream.clone(),
+        ..std.sys.command(exe)
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: log_stream,
+        own_group: true,
+        ..std.sys.SpawnOptions.piped()
+    }
+    let child = try { std.sys.spawn_io(cmd, spawn_opts)? } catch {
+        e => {
+            if owns_profile { let _ = remove_profile_dir(profile_dir) }
+            fail Error.LaunchFailed { msg: "spawn $exe: $e" }
+        }
+    }
+
+    let url_res = try wait_devtools_url(mut child, port_file, opts.startup_timeout_ms)
+    let ws_url = match move url_res {
+        .Ok(u) => u,
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            if owns_profile { let _ = remove_profile_dir(profile_dir) }
+            fail e
+        }
+    }
+
+    let dial = DialOptions { connect_timeout_ms: opts.startup_timeout_ms }
+    let client_res = try Client.connect(ws_url, dial)
+    let client = match move client_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            if owns_profile { let _ = remove_profile_dir(profile_dir) }
+            fail e
+        }
+    }
+    client.timeout_ms = opts.command_timeout_ms
+    Browser { client, process: .Owned(move child), profile_dir, owns_profile, ws_url }
+}
+
+/// Wraps an existing client (for example `Client.mock`) as an externally owned browser.
+pub fn Browser.attach(move client: Client) -> Browser {
+    Browser { client, process: .External, profile_dir: "", owns_profile: false, ws_url: "" }
+}
+
+/// Connects to a running browser's WebSocket URL (`ws://.../devtools/browser/<id>`).
+pub fn Browser.connect(ws_url: str, opts: DialOptions) -> Browser needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    let client = Client.connect(ws_url, opts)?
+    Browser { client, process: .External, profile_dir: "", owns_profile: false, ws_url: ws_url.clone() }
+}
+
+/// Connects to a browser started with `--remote-debugging-port`, given `host:port`.
+pub fn Browser.connect_endpoint(endpoint: str) -> Browser needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    let ws_url = discover_ws_url(endpoint)?
+    Browser.connect(ws_url, DialOptions {})?
+}
+
+/// Whether this browser process was launched (and will be killed) by this `Browser`.
+pub fn Browser.owns_process(b: Browser) -> bool {
+    b.process is .Owned(_)
+}
+
+/// Raw browser-level command passthrough for any CDP method.
+pub fn Browser.call(mut b: Browser, method: str, params_json: str) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    b.client.call(method, params_json, .None)?
+}
+
+/// Raw page-level command passthrough for any CDP method on `page`'s session.
+pub fn Browser.call_page(mut b: Browser, page: Page, method: str, params_json: str) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    b.client.call(method, params_json, page.session())?
+}
+
+pub fn Browser.version(mut b: Browser) -> BrowserVersion needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let raw = b.client.call("Browser.getVersion", "", .None)?
+    decode_json<BrowserVersion>(raw)?
+}
+
+/// Opens a new `about:blank` tab, attaches a flat session, and enables the `Page` and `Runtime`
+/// domains on it.
+pub fn Browser.new_page(mut b: Browser) -> Page needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let created = b.client.call("Target.createTarget", "{\"url\":\"about:blank\"}", .None)?
+    let target_id = jstr(std.json.Cursor.new(created), "targetId")?
+    let attach_params = "{\"targetId\":${json_quote(target_id)},\"flatten\":true}"
+    let attached = b.client.call("Target.attachToTarget", attach_params, .None)?
+    let session_id = jstr(std.json.Cursor.new(attached), "sessionId")?
+    let page = Page { target_id, session_id }
+    let _ = b.client.call("Page.enable", "", page.session())?
+    let _ = b.client.call("Runtime.enable", "", page.session())?
+    page
+}
+
+/// Closes a tab.
+pub fn Browser.close_page(mut b: Browser, page: Page) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let _ = b.client.call("Target.closeTarget", "{\"targetId\":${json_quote(page.target_id)}}", .None)?
+}
+
+priv fn wait_event_name(w: WaitUntil) -> Option<str> {
+    match w {
+        .Commit => .None,
+        .DomContentLoaded => .Some("Page.domContentEventFired"),
+        .Load => .Some("Page.loadEventFired"),
+    }
+}
+
+priv fn discard_lifecycle(mut b: Browser, page: Page) {
+    let _ = b.client.discard_events("Page.loadEventFired", page.session())
+    let _ = b.client.discard_events("Page.domContentEventFired", page.session())
+}
+
+/// Navigates `page` to `url` and waits according to `opts.wait_until`.
+pub fn Browser.goto_with(mut b: Browser, page: Page, url: str, opts: NavigateOptions) -> Navigation needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if url.trim().is_empty() {
+        fail Error.InvalidArgument { msg: "navigation URL is empty" }
+    }
+    // Drop lifecycle events from earlier loads so the wait below only sees this navigation.
+    discard_lifecycle(mut b, page)
+    let params = "{\"url\":${json_quote(url)}}"
+    let res = b.client.call_with_timeout("Page.navigate", params, page.session(), opts.timeout_ms)?
+    let c = std.json.Cursor.new(res)
+    if jopt_str(c, "errorText")? is .Some(reason) {
+        if !reason.is_empty() {
+            fail Error.NavigationFailed { url: url.clone(), reason }
+        }
+    }
+    let frame_id = (jopt_str(c, "frameId")?) ?? ""
+    let loader_id = jopt_str(c, "loaderId")?
+    let ev_name = wait_event_name(opts.wait_until)
+    if loader_id is .Some(_) {
+        if ev_name is .Some(ev) {
+            let _ = b.client.wait_event(ev, page.session(), opts.timeout_ms)?
+        }
+    }
+    Navigation { frame_id, loader_id, url: url.clone() }
+}
+
+/// Navigates and waits for the `load` event.
+pub fn Browser.goto(mut b: Browser, page: Page, url: str) -> Navigation needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let t = b.client.timeout_ms
+    b.goto_with(page, url, NavigateOptions { timeout_ms: t })?
+}
+
+/// Reloads `page` and waits for the `load` event.
+pub fn Browser.reload(mut b: Browser, page: Page) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    discard_lifecycle(mut b, page)
+    let _ = b.client.call("Page.reload", "{}", page.session())?
+    let t = b.client.timeout_ms
+    let _ = b.client.wait_event("Page.loadEventFired", page.session(), t)?
+}
+
+/// Turns a `Runtime.evaluate` result into the JSON text of its value (`null` for `undefined`),
+/// failing `Error.JsException` when the script threw.
+pub fn parse_evaluate_result(raw: str) -> str fails { Error } {
+    let root = std.json.Cursor.new(raw)
+    if jopt_field(root, "exceptionDetails")? is .Some(ex) {
+        let text = (jopt_str(ex, "text")?) ?? "Uncaught exception"
+        let description: Option<str> = match jopt_field(ex, "exception")? {
+            .Some(obj) => jopt_str(obj, "description")?,
+            .None => .None,
+        }
+        fail Error.JsException { text, description }
+    }
+    let r = jfield(root, "result")?
+    let ty = (jopt_str(r, "type")?) ?? "undefined"
+    if ty == "undefined" { return "null" }
+    if jopt_field(r, "value")? is .Some(v) {
+        return json_cursor_raw_str(v)?
+    }
+    if jopt_str(r, "unserializableValue")? is .Some(u) {
+        return json_quote(u)
+    }
+    if jopt_str(r, "description")? is .Some(d) {
+        return json_quote(d)
+    }
+    "null"
+}
+
+priv fn evaluate_params(expression: str) -> str {
+    "{\"expression\":${json_quote(expression)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}"
+}
+
+/// Evaluates `expression` in the page (awaiting promises) and returns its value as JSON text.
+pub fn Browser.evaluate(mut b: Browser, page: Page, expression: str) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let raw = b.client.call("Runtime.evaluate", evaluate_params(expression), page.session())?
+    parse_evaluate_result(raw)?
+}
+
+/// Evaluates `expression` and decodes a string result (`""` for `null`/`undefined`).
+pub fn Browser.evaluate_str(mut b: Browser, page: Page, expression: str) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let v = b.evaluate(page, expression)?
+    if v == "null" { return "" }
+    decode_json<str>(v)?
+}
+
+/// Evaluates `expression` and decodes a boolean result.
+pub fn Browser.evaluate_bool(mut b: Browser, page: Page, expression: str) -> bool needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let v = b.evaluate(page, expression)?
+    decode_json<bool>(v)?
+}
+
+/// Evaluates `expression` and decodes a numeric result.
+pub fn Browser.evaluate_f64(mut b: Browser, page: Page, expression: str) -> f64 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let v = b.evaluate(page, expression)?
+    decode_json<f64>(v)?
+}
+
+pub fn Browser.title(mut b: Browser, page: Page) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    b.evaluate_str(page, "document.title")?
+}
+
+pub fn Browser.url(mut b: Browser, page: Page) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    b.evaluate_str(page, "location.href")?
+}
+
+/// Full serialized HTML of the current document (after JavaScript ran).
+pub fn Browser.content(mut b: Browser, page: Page) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    b.evaluate_str(page, "document.documentElement ? document.documentElement.outerHTML : ''")?
+}
+
+/// Waits until `selector` matches an element, polling inside the page so no host sleep is needed.
+pub fn Browser.wait_for_selector(mut b: Browser, page: Page, selector: str, timeout_ms: u64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "new Promise((resolve) => { const sel = ${json_quote(selector)}; const deadline = Date.now() + $timeout_ms; const tick = () => { let el = null; try { el = document.querySelector(sel); } catch (e) { resolve('invalid'); return; } if (el) { resolve('found'); return; } if (Date.now() >= deadline) { resolve('timeout'); return; } setTimeout(tick, 50); }; tick(); })"
+    let raw = b.client.call_with_timeout("Runtime.evaluate", evaluate_params(js), page.session(), timeout_ms + 5_000u64)?
+    let state = decode_json<str>(parse_evaluate_result(raw)?)?
+    if state == "found" { return }
+    if state == "invalid" {
+        fail Error.InvalidArgument { msg: "invalid CSS selector: $selector" }
+    }
+    fail Error.Timeout { what: "selector $selector", timeout_ms }
+}
+
+/// `innerText` of the first element matching `selector`.
+pub fn Browser.text_of(mut b: Browser, page: Page, selector: str) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "(() => { const el = document.querySelector(${json_quote(selector)}); return el ? el.innerText : null; })()"
+    let v = b.evaluate(page, js)?
+    if v == "null" { fail Error.ElementNotFound { selector: selector.clone() } }
+    decode_json<str>(v)?
+}
+
+/// `innerText` of every element matching `selector`, in document order.
+pub fn Browser.texts_of(mut b: Browser, page: Page, selector: str) -> Vec<str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "Array.from(document.querySelectorAll(${json_quote(selector)}), (el) => el.innerText)"
+    let v = b.evaluate(page, js)?
+    decode_json<Vec<str>>(v)?
+}
+
+/// Attribute `name` of the first element matching `selector` (`.None` when absent).
+pub fn Browser.attribute(mut b: Browser, page: Page, selector: str, name: str) -> Option<str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return { found: false }; return { found: true, value: el.getAttribute(${json_quote(name)}) }; })()"
+    let v = b.evaluate(page, js)?
+    let c = std.json.Cursor.new(v)
+    if !((jopt_bool(c, "found")?) ?? false) {
+        fail Error.ElementNotFound { selector: selector.clone() }
+    }
+    jopt_str(c, "value")?
+}
+
+priv fn element_center(mut b: Browser, page: Page, selector: str) -> (f64, f64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()"
+    let v = b.evaluate(page, js)?
+    if v == "null" { fail Error.ElementNotFound { selector: selector.clone() } }
+    let c = std.json.Cursor.new(v)
+    let x = (jopt_f64(c, "x")?) ?? 0.0
+    let y = (jopt_f64(c, "y")?) ?? 0.0
+    (x, y)
+}
+
+priv fn mouse_event_params(kind: str, x: f64, y: f64, click_count: u64) -> str {
+    if click_count == 0u64 {
+        "{\"type\":${json_quote(kind)},\"x\":${json_f64(x)},\"y\":${json_f64(y)}}"
+    } else {
+        "{\"type\":${json_quote(kind)},\"x\":${json_f64(x)},\"y\":${json_f64(y)},\"button\":\"left\",\"buttons\":1,\"clickCount\":$click_count}"
+    }
+}
+
+/// Clicks the center of the first element matching `selector` with real (trusted) mouse events,
+/// scrolling it into view first.
+pub fn Browser.click(mut b: Browser, page: Page, selector: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let (x, y) = element_center(mut b, page, selector)?
+    let _ = b.client.call("Input.dispatchMouseEvent", mouse_event_params("mouseMoved", x, y, 0u64), page.session())?
+    let _ = b.client.call("Input.dispatchMouseEvent", mouse_event_params("mousePressed", x, y, 1u64), page.session())?
+    let _ = b.client.call("Input.dispatchMouseEvent", mouse_event_params("mouseReleased", x, y, 1u64), page.session())?
+}
+
+/// Focuses the first element matching `selector` and inserts `text` as if typed or pasted.
+pub fn Browser.type_text(mut b: Browser, page: Page, selector: str, text: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return false; el.focus(); return true; })()"
+    if !b.evaluate_bool(page, js)? {
+        fail Error.ElementNotFound { selector: selector.clone() }
+    }
+    let _ = b.client.call("Input.insertText", "{\"text\":${json_quote(text)}}", page.session())?
+}
+
+/// Key data for named keys (`Enter`, `Tab`, `Escape`, `Backspace`, `Delete`, arrows, `Home`,
+/// `End`, `PageUp`, `PageDown`, `Space`) or any single printable ASCII character.
+pub fn key_definition(key: str) -> Option<KeyDef> {
+    let named: Option<KeyDef> = if key == "Enter" {
+        .Some(KeyDef { key: "Enter", code: "Enter", key_code: 13u64, text: "\r" })
+    } else if key == "Tab" {
+        .Some(KeyDef { key: "Tab", code: "Tab", key_code: 9u64, text: "" })
+    } else if key == "Escape" {
+        .Some(KeyDef { key: "Escape", code: "Escape", key_code: 27u64, text: "" })
+    } else if key == "Backspace" {
+        .Some(KeyDef { key: "Backspace", code: "Backspace", key_code: 8u64, text: "" })
+    } else if key == "Delete" {
+        .Some(KeyDef { key: "Delete", code: "Delete", key_code: 46u64, text: "" })
+    } else if key == "ArrowLeft" {
+        .Some(KeyDef { key: "ArrowLeft", code: "ArrowLeft", key_code: 37u64, text: "" })
+    } else if key == "ArrowUp" {
+        .Some(KeyDef { key: "ArrowUp", code: "ArrowUp", key_code: 38u64, text: "" })
+    } else if key == "ArrowRight" {
+        .Some(KeyDef { key: "ArrowRight", code: "ArrowRight", key_code: 39u64, text: "" })
+    } else if key == "ArrowDown" {
+        .Some(KeyDef { key: "ArrowDown", code: "ArrowDown", key_code: 40u64, text: "" })
+    } else if key == "Home" {
+        .Some(KeyDef { key: "Home", code: "Home", key_code: 36u64, text: "" })
+    } else if key == "End" {
+        .Some(KeyDef { key: "End", code: "End", key_code: 35u64, text: "" })
+    } else if key == "PageUp" {
+        .Some(KeyDef { key: "PageUp", code: "PageUp", key_code: 33u64, text: "" })
+    } else if key == "PageDown" {
+        .Some(KeyDef { key: "PageDown", code: "PageDown", key_code: 34u64, text: "" })
+    } else if key == "Space" || key == " " {
+        .Some(KeyDef { key: " ", code: "Space", key_code: 32u64, text: " " })
+    } else {
+        .None
+    }
+    if named is .Some(_) { return named }
+    if key.len() != 1u64 { return .None }
+    let ch = key.byte(0u64)
+    if ch < 33u8 || ch > 126u8 { return .None }
+    let is_lower = ch >= 'a' && ch <= 'z'
+    let upper: u8 = if is_lower { ch - 32u8 } else { ch }
+    let is_letter = upper >= 'A' && upper <= 'Z'
+    let is_digit = upper >= '0' && upper <= '9'
+    let code: str = if is_letter {
+        "Key${ascii_str(upper)}"
+    } else if is_digit {
+        "Digit$key"
+    } else {
+        ""
+    }
+    .Some(KeyDef {
+        key: key.clone(),
+        code,
+        key_code: if is_letter || is_digit { upper.to_u64() } else { 0u64 },
+        text: key.clone(),
+    })
+}
+
+priv fn ascii_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1u64)
+    buf.push_byte(b)
+    match try buf.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "?",
+    }
+}
+
+/// Presses and releases one key on the focused element.
+pub fn Browser.press_key(mut b: Browser, page: Page, key: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let .Some(k) = key_definition(key) else {
+        fail Error.InvalidArgument { msg: "unsupported key: $key" }
+    }
+    let base = "\"key\":${json_quote(k.key)},\"code\":${json_quote(k.code)},\"windowsVirtualKeyCode\":${k.key_code},\"nativeVirtualKeyCode\":${k.key_code}"
+    let down = if k.text.is_empty() {
+        "{\"type\":\"rawKeyDown\",$base}"
+    } else {
+        "{\"type\":\"keyDown\",$base,\"text\":${json_quote(k.text)},\"unmodifiedText\":${json_quote(k.text)}}"
+    }
+    let _ = b.client.call("Input.dispatchKeyEvent", down, page.session())?
+    let _ = b.client.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$base}", page.session())?
+}
+
+/// Captures a screenshot and returns the encoded image bytes.
+pub fn Browser.screenshot(mut b: Browser, page: Page, opts: ScreenshotOptions) -> Vec<u8> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let params = "{\"format\":\"${opts.format.name()}\""
+    if opts.format != .Png {
+        params.push(",\"quality\":${opts.quality}")
+    }
+    if opts.full_page {
+        let metrics = b.client.call("Page.getLayoutMetrics", "", page.session())?
+        let c = std.json.Cursor.new(metrics)
+        let size = match jopt_field(c, "cssContentSize")? {
+            .Some(s) => s,
+            .None => jfield(c, "contentSize")?,
+        }
+        let w = (jopt_f64(size, "width")?) ?? 0.0
+        let h = (jopt_f64(size, "height")?) ?? 0.0
+        if w > 0.0 && h > 0.0 {
+            params.push(",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":${json_f64(w)},\"height\":${json_f64(h)},\"scale\":1}")
+        }
+    }
+    params.push("}")
+    let timeout = std.num.max(b.client.timeout_ms, 60_000u64)
+    let res = b.client.call_with_timeout("Page.captureScreenshot", params, page.session(), timeout)?
+    decode_base64(jstr(std.json.Cursor.new(res), "data")?)?
+}
+
+/// Prints the page to PDF (headless mode only) and returns the PDF bytes.
+pub fn Browser.pdf(mut b: Browser, page: Page, opts: PdfOptions) -> Vec<u8> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let m = json_f64(opts.margin_in)
+    let params = "{\"landscape\":${json_bool(opts.landscape)},\"printBackground\":${json_bool(opts.print_background)},\"scale\":${json_f64(opts.scale)},\"paperWidth\":${json_f64(opts.paper_width_in)},\"paperHeight\":${json_f64(opts.paper_height_in)},\"marginTop\":$m,\"marginBottom\":$m,\"marginLeft\":$m,\"marginRight\":$m,\"preferCSSPageSize\":${json_bool(opts.prefer_css_page_size)}}"
+    let timeout = std.num.max(b.client.timeout_ms, 60_000u64)
+    let res = b.client.call_with_timeout("Page.printToPDF", params, page.session(), timeout)?
+    decode_base64(jstr(std.json.Cursor.new(res), "data")?)?
+}
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        e => fail Error.Io { msg: "write $path: $e" }
+    }
+}
+
+/// Captures a screenshot and writes it to `path`, returning the byte count.
+pub fn Browser.save_screenshot(mut b: Browser, page: Page, path: str, opts: ScreenshotOptions) -> u64 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { Error } {
+    let bytes = b.screenshot(page, opts)?
+    write_bytes(path, bytes)?
+    bytes.len()
+}
+
+/// Prints the page to PDF and writes it to `path`, returning the byte count.
+pub fn Browser.save_pdf(mut b: Browser, page: Page, path: str, opts: PdfOptions) -> u64 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Fs,
+} fails { Error } {
+    let bytes = b.pdf(page, opts)?
+    write_bytes(path, bytes)?
+    bytes.len()
+}
+
+pub fn Browser.set_viewport(mut b: Browser, page: Page, vp: Viewport) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let params = "{\"width\":${vp.width},\"height\":${vp.height},\"deviceScaleFactor\":${json_f64(vp.device_scale_factor)},\"mobile\":${json_bool(vp.mobile)}}"
+    let _ = b.client.call("Emulation.setDeviceMetricsOverride", params, page.session())?
+}
+
+pub fn Browser.set_user_agent(mut b: Browser, page: Page, user_agent: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let _ = b.client.call("Emulation.setUserAgentOverride", "{\"userAgent\":${json_quote(user_agent)}}", page.session())?
+}
+
+/// Enables the `Network` domain so `Network.*` events start arriving (collect them with
+/// `b.client.poll_events` and `b.client.drain_events`).
+pub fn Browser.enable_network(mut b: Browser, page: Page) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let _ = b.client.call("Network.enable", "{}", page.session())?
+}
+
+/// Parses the `cookies` array of a `Network.getCookies` result.
+pub fn parse_cookies(raw: str) -> Vec<Cookie> fails { Error } {
+    let arr = jfield(std.json.Cursor.new(raw), "cookies")?
+    let out: Vec<Cookie> = []
+    let it = arr
+    loop {
+        let el_opt = try { it.next_elem()? } catch {
+            e => fail Error.Json { msg: "cookies[]: ${e.format()}" }
+        }
+        let .Some(el) = el_opt else { break }
+        out.push(Cookie {
+            name: jstr(el, "name")?,
+            value: (jopt_str(el, "value")?) ?? "",
+            domain: (jopt_str(el, "domain")?) ?? "",
+            path: (jopt_str(el, "path")?) ?? "/",
+            expires: (jopt_f64(el, "expires")?) ?? -1.0,
+            http_only: (jopt_bool(el, "httpOnly")?) ?? false,
+            secure: (jopt_bool(el, "secure")?) ?? false,
+            session: (jopt_bool(el, "session")?) ?? false,
+        })
+    }
+    out
+}
+
+/// Cookies visible to the page's current URL.
+pub fn Browser.cookies(mut b: Browser, page: Page) -> Vec<Cookie> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let raw = b.client.call("Network.getCookies", "{}", page.session())?
+    parse_cookies(raw)?
+}
+
+/// Sets a cookie for `url` (for example `https://example.com/`).
+pub fn Browser.set_cookie(mut b: Browser, page: Page, cookie: Cookie, url: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let params = "{\"name\":${json_quote(cookie.name)},\"value\":${json_quote(cookie.value)},\"url\":${json_quote(url)},\"path\":${json_quote(cookie.path)},\"secure\":${json_bool(cookie.secure)},\"httpOnly\":${json_bool(cookie.http_only)}}"
+    let res = b.client.call("Network.setCookie", params, page.session())?
+    if (jopt_bool(std.json.Cursor.new(res), "success")?) == .Some(false) {
+        fail Error.InvalidArgument { msg: "browser rejected cookie ${cookie.name} for $url" }
+    }
+}
+
+/// Shuts the browser down. An owned browser gets `Browser.close`, is reaped (or killed after
+/// 5 seconds), and its temporary profile is removed; an external browser only loses the
+/// connection. Fails `Error.Io` only when the temporary profile could not be removed.
+pub fn Browser.close(move b: Browser) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Fs,
+} fails { Error } {
+    let Browser { client, process, profile_dir, owns_profile, ws_url: _ } = move b
+    match move process {
+        .Owned(child) => {
+            // Chrome usually drops the socket before answering Browser.close, so Closed and
+            // Timeout both count as an accepted shutdown request.
+            let req = try client.call_with_timeout("Browser.close", "", .None, 3_000u64)
+            let accepted = match req {
+                .Ok(_) => true,
+                .Err(Error.Closed { .. }) | .Err(Error.Timeout { .. }) | .Err(Error.Transport { .. }) => true,
+                .Err(_) => false,
+            }
+            Client.abort(move client)
+            let wait_ns: u64 = if accepted { 5_000_000_000u64 } else { 500_000_000u64 }
+            let exited: Option<std.sys.Exit> = try { child.wait_within(wait_ns)? } catch {
+                std.sys.IoError { .. } => .None
+            }
+            if exited is .Some(_) {
+                let _reaped: Option<std.sys.Exit> = try std.sys.IoChild.close_exit(move child)
+            } else {
+                std.sys.IoChild.abort(move child)
+            }
+        }
+        .External => Client.close(move client),
+    }
+    if owns_profile {
+        if remove_profile_dir(profile_dir) is .Some(err) {
+            fail Error.Io { msg: "remove profile $profile_dir: $err" }
+        }
+    }
+}

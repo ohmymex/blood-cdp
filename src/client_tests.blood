@@ -1,0 +1,110 @@
+namespace cdp
+
+test "call correlates responses by id and buffers interleaved events" {
+    provide { std.sys.Host } {
+        let m = MockTransport.new()
+        m.push_incoming("{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{}}}")
+        m.push_incoming("{\"id\":99,\"result\":{}}")
+        m.on_method("Browser.getVersion", "{\"product\":\"HeadlessChrome/131\"}")
+        let c = Client.mock(move m)
+        defer Client.close(move c)
+
+        let res = c.call("Browser.getVersion", "", .None)?
+        assert res == "{\"product\":\"HeadlessChrome/131\"}"
+        assert c.buffered_events() == 1u64
+        let sent = c.sent_frames()
+        assert sent.len() == 1u64
+        assert sent[0] == "{\"id\":1,\"method\":\"Browser.getVersion\"}"
+        assert c.take_event("Target.targetCreated", .None) is .Some(_)
+        assert c.buffered_events() == 0u64
+    }
+}
+
+test "protocol errors surface method, code and message" {
+    provide { std.sys.Host } {
+        let m = MockTransport.new()
+        m.on_method_error("Target.attachToTarget", -32602i64, "No target with given id found")
+        let c = Client.mock(move m)
+        defer Client.close(move c)
+
+        let res: Result<str, Error> = try c.call("Target.attachToTarget", "{\"targetId\":\"nope\"}", .None)
+        match res {
+            .Err(Error.Protocol { method, code, message, .. }) => {
+                assert method == "Target.attachToTarget"
+                assert code == -32602i64
+                assert message == "No target with given id found"
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "wait_event prefers buffered events and filters by session" {
+    provide { std.sys.Host } {
+        let m = MockTransport.new()
+        m.push_incoming("{\"method\":\"Page.loadEventFired\",\"sessionId\":\"S2\",\"params\":{}}")
+        m.push_incoming("{\"method\":\"Page.loadEventFired\",\"sessionId\":\"S1\",\"params\":{\"timestamp\":2}}")
+        let c = Client.mock(move m)
+        defer Client.close(move c)
+
+        let ev = c.wait_event("Page.loadEventFired", .Some("S1"), 100u64)?
+        assert ev.params_json == "{\"timestamp\":2}"
+        assert c.buffered_events() == 1u64
+
+        let other = c.wait_event("Page.loadEventFired", .Some("S2"), 100u64)?
+        let sid = other.session_id.clone()
+        assert sid == .Some("S2")
+        assert c.buffered_events() == 0u64
+    }
+}
+
+test "call times out with the method name when no reply arrives" {
+    provide { std.sys.Host } {
+        let c = Client.mock(MockTransport.new())
+        defer Client.close(move c)
+
+        let res: Result<str, Error> = try c.call_with_timeout("Page.navigate", "{}", .Some("S1"), 20u64)
+        match res {
+            .Err(Error.Timeout { what, timeout_ms }) => {
+                assert what == "Page.navigate"
+                assert timeout_ms == 20u64
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "event buffer drops the oldest events beyond its cap" {
+    provide { std.sys.Host } {
+        let m = MockTransport.new()
+        m.push_incoming("{\"method\":\"E.one\",\"params\":{}}")
+        m.push_incoming("{\"method\":\"E.two\",\"params\":{}}")
+        m.push_incoming("{\"method\":\"E.three\",\"params\":{}}")
+        m.on_method("Runtime.enable", "{}")
+        let c = Client.mock(move m)
+        defer Client.close(move c)
+        c.max_buffered_events = 2u64
+
+        let _ = c.call("Runtime.enable", "", .None)?
+        assert c.buffered_events() == 2u64
+        assert c.dropped_events == 1u64
+        assert c.take_event("E.one", .None) is .None
+        let rest = c.drain_events("", .None)
+        assert rest.len() == 2u64
+        assert rest[0].method == "E.two"
+        assert rest[1].method == "E.three"
+    }
+}
+
+test "sending on a closed transport fails with Closed" {
+    provide { std.sys.Host } {
+        let m = MockTransport.new()
+        m.closed = true
+        let c = Client.mock(move m)
+        defer Client.close(move c)
+        assert !c.is_open()
+
+        let res: Result<str, Error> = try c.call("Browser.getVersion", "", .None)
+        assert res is .Err(Error.Closed { .. })
+    }
+}

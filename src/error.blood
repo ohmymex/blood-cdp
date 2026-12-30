@@ -1,0 +1,75 @@
+namespace cdp
+
+/// Errors returned by CDP transport, launcher, protocol codec, and browser/page automation APIs.
+@derive(Eq)
+pub enum Error {
+    /// No Chromium-based browser binary could be found in configured paths or `PATH`.
+    ChromeNotFound { searched: str },
+    /// Failed to spawn or initialize the Chromium child process.
+    LaunchFailed { msg: str },
+    /// Failed to discover the DevTools WebSocket endpoint via `DevToolsActivePort`, stderr, or `/json/version`.
+    DiscoveryFailed { msg: str },
+    /// Underlying WebSocket or HTTP transport error.
+    Transport { msg: str },
+    /// Chrome DevTools Protocol returned a JSON-RPC error object for a command.
+    Protocol { method: str, code: i64, message: str, data: Option<str> },
+    /// Failed to decode or validate a CDP JSON payload.
+    Json { msg: str },
+    /// Command, event wait, or selector wait exceeded its deadline.
+    Timeout { what: str, timeout_ms: u64 },
+    /// The underlying CDP connection closed before completing the operation.
+    Closed { why: str },
+    /// JavaScript execution via `Runtime.evaluate` threw an uncaught exception.
+    JsException { text: str, description: Option<str> },
+    /// A DOM query or interaction could not locate the target selector or node.
+    ElementNotFound { selector: str },
+    /// A binary CDP response (screenshot or PDF) carried invalid Base64 data.
+    InvalidBase64 { msg: str },
+    /// `Page.navigate` reported a network-level failure (for example `net::ERR_NAME_NOT_RESOLVED`).
+    NavigationFailed { url: str, reason: str },
+    /// A caller-supplied argument was rejected before any CDP command was sent.
+    InvalidArgument { msg: str },
+    /// Local filesystem or OS I/O error (profile setup, file output, etc.).
+    Io { msg: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .ChromeNotFound { searched } => s.push("chrome binary not found (searched: $searched)"),
+            .LaunchFailed { msg } => s.push("chrome launch failed: $msg"),
+            .DiscoveryFailed { msg } => s.push("devtools discovery failed: $msg"),
+            .Transport { msg } => s.push("cdp transport error: $msg"),
+            .Protocol { method, code, message, data } => {
+                s.push("cdp protocol error in $method ($code): $message")
+                if data is .Some(d) {
+                    if !d.is_empty() {
+                        s.push(" [$d]")
+                    }
+                }
+            }
+            .Json { msg } => s.push("cdp json error: $msg"),
+            .Timeout { what, timeout_ms } => s.push("cdp timeout waiting for $what after ${timeout_ms}ms"),
+            .Closed { why } => s.push("cdp connection closed: $why"),
+            .JsException { text, description } => {
+                s.push("js exception: $text")
+                if description is .Some(desc) {
+                    if !desc.is_empty() && desc != text {
+                        s.push(" ($desc)")
+                    }
+                }
+            }
+            .ElementNotFound { selector } => s.push("element not found: $selector"),
+            .InvalidBase64 { msg } => s.push("invalid base64 payload: $msg"),
+            .NavigationFailed { url, reason } => s.push("navigation to $url failed: $reason"),
+            .InvalidArgument { msg } => s.push("invalid argument: $msg"),
+            .Io { msg } => s.push("io error: $msg"),
+        }
+    }
+}
+
+pub fn Error.describe(e: Error) -> str {
+    let out = ""
+    e.show(mut out)
+    out
+}

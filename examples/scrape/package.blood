@@ -1,0 +1,9 @@
+Package {
+    name: "cdp_scrape"
+    version: "0.1.0"
+    entry: "cdp_scrape.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "cdp", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

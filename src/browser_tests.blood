@@ -1,0 +1,245 @@
+namespace cdp
+
+priv fn close_for_test(move b: Browser) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Fs,
+} {
+    let res = try Browser.close(move b)
+    assert res.is_ok()
+}
+
+priv fn page_mock() -> MockTransport {
+    let m = MockTransport.new()
+    m.on_method("Target.createTarget", "{\"targetId\":\"T1\"}")
+    m.on_method("Target.attachToTarget", "{\"sessionId\":\"S1\"}")
+    m.on_method("Page.enable", "{}")
+    m.on_method("Runtime.enable", "{}")
+    m
+}
+
+priv fn count_containing(frames: Vec<str>, needle: str) -> u64 {
+    let n: u64 = 0u64
+    for f in frames {
+        if f.contains(needle) { n += 1u64 }
+    }
+    n
+}
+
+test "new_page creates a target, attaches a flat session and enables domains" {
+    provide { std.sys.Host } {
+        let b = Browser.attach(Client.mock(page_mock()))
+        defer close_for_test(move b)
+        assert !b.owns_process()
+
+        let page = b.new_page()?
+        assert page.target_id == "T1"
+        assert page.session_id == "S1"
+        let sent = b.client.sent_frames()
+        assert sent.len() == 4u64
+        assert sent[0] == "{\"id\":1,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}"
+        assert sent[1] == "{\"id\":2,\"method\":\"Target.attachToTarget\",\"params\":{\"targetId\":\"T1\",\"flatten\":true}}"
+        assert sent[2] == "{\"id\":3,\"method\":\"Page.enable\",\"sessionId\":\"S1\"}"
+        assert sent[3] == "{\"id\":4,\"method\":\"Runtime.enable\",\"sessionId\":\"S1\"}"
+    }
+}
+
+test "goto discards stale load events and waits for the new one" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        // A load event from about:blank arrives while new_page runs and gets buffered.
+        m.push_incoming("{\"method\":\"Page.loadEventFired\",\"sessionId\":\"S1\",\"params\":{\"timestamp\":1}}")
+        m.on_method_with_event(
+            "Page.navigate",
+            "{\"frameId\":\"F1\",\"loaderId\":\"L1\"}",
+            CdpEvent { method: "Page.loadEventFired", params_json: "{\"timestamp\":2}" },
+        )
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+
+        let page = b.new_page()?
+        assert b.client.buffered_events() == 1u64
+        let nav = b.goto(page, "https://example.com/")?
+        assert nav.frame_id == "F1"
+        let lid = nav.loader_id.clone()
+        assert lid == .Some("L1")
+        assert b.client.buffered_events() == 0u64
+        let sent = b.client.sent_frames()
+        assert sent[4] == "{\"id\":5,\"method\":\"Page.navigate\",\"sessionId\":\"S1\",\"params\":{\"url\":\"https://example.com/\"}}"
+    }
+}
+
+test "goto reports network failures and skips waiting on same-document moves" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method_once("Page.navigate", "{\"frameId\":\"F1\",\"loaderId\":\"L1\",\"errorText\":\"net::ERR_NAME_NOT_RESOLVED\"}")
+        m.on_method_once("Page.navigate", "{\"frameId\":\"F1\"}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        let failed: Result<Navigation, Error> = try b.goto(page, "https://nope.invalid/")
+        match failed {
+            .Err(Error.NavigationFailed { url, reason }) => {
+                assert url == "https://nope.invalid/"
+                assert reason == "net::ERR_NAME_NOT_RESOLVED"
+            }
+            _ => assert false,
+        }
+
+        let same_doc = b.goto(page, "https://example.com/#section")?
+        assert same_doc.loader_id is .None
+
+        let empty: Result<Navigation, Error> = try b.goto(page, "  ")
+        assert empty is .Err(Error.InvalidArgument { .. })
+    }
+}
+
+test "evaluate helpers decode strings, numbers and exceptions" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"Example Domain\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"number\",\"value\":3.5}}")
+        m.on_method_once(
+            "Runtime.evaluate",
+            "{\"result\":{\"type\":\"object\"},\"exceptionDetails\":{\"text\":\"Uncaught\",\"exception\":{\"description\":\"TypeError: boom\"}}}",
+        )
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        assert b.title(page)? == "Example Domain"
+        assert b.evaluate_f64(page, "1.5 + 2")? == 3.5
+        let thrown: Result<str, Error> = try b.evaluate(page, "boom()")
+        assert thrown is .Err(Error.JsException { .. })
+
+        let sent = b.client.sent_frames()
+        assert sent[4].contains("\"expression\":\"document.title\"")
+        assert sent[4].contains("\"returnByValue\":true")
+        assert sent[4].contains("\"awaitPromise\":true")
+    }
+}
+
+test "click dispatches move, press and release at the element center" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"x\":100.5,\"y\":40}}}")
+        m.on_method("Input.dispatchMouseEvent", "{}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        b.click(page, "#submit")?
+        let sent = b.client.sent_frames()
+        assert count_containing(sent, "Input.dispatchMouseEvent") == 3u64
+        assert sent[5].contains("\"type\":\"mouseMoved\"")
+        assert sent[6].contains("\"type\":\"mousePressed\"")
+        assert sent[6].contains("\"x\":100.5")
+        assert sent[6].contains("\"clickCount\":1")
+        assert sent[7].contains("\"type\":\"mouseReleased\"")
+    }
+}
+
+test "click and type_text report missing elements" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"boolean\",\"value\":false}}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        let c: Result<(), Error> = try b.click(page, "#missing")
+        assert c is .Err(Error.ElementNotFound { .. })
+        let t: Result<(), Error> = try b.type_text(page, "#missing", "x")
+        assert t is .Err(Error.ElementNotFound { .. })
+    }
+}
+
+test "type_text focuses then inserts escaped text, press_key sends down and up" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method("Runtime.evaluate", "{\"result\":{\"type\":\"boolean\",\"value\":true}}")
+        m.on_method("Input.insertText", "{}")
+        m.on_method("Input.dispatchKeyEvent", "{}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        b.type_text(page, "#q", "hello \"blood\"")?
+        b.press_key(page, "Enter")?
+        let sent = b.client.sent_frames()
+        assert sent[5] == "{\"id\":6,\"method\":\"Input.insertText\",\"sessionId\":\"S1\",\"params\":{\"text\":\"hello \\\"blood\\\"\"}}"
+        assert sent[6].contains("\"type\":\"keyDown\"")
+        assert sent[6].contains("\"windowsVirtualKeyCode\":13")
+        assert sent[6].contains("\"text\":\"\\r\"")
+        assert sent[7].contains("\"type\":\"keyUp\"")
+
+        let bad: Result<(), Error> = try b.press_key(page, "NotAKey")
+        assert bad is .Err(Error.InvalidArgument { .. })
+    }
+}
+
+test "screenshot decodes base64 and full_page clips to the content size" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method("Page.getLayoutMetrics", "{\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":1280,\"height\":3000}}")
+        m.on_method("Page.captureScreenshot", "{\"data\":\"iVBORw0KGgo=\"}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        let shot = b.screenshot(page, ScreenshotOptions {})?
+        assert shot.len() == 8u64
+        assert shot[0] == 0x89u8
+
+        let full = b.screenshot(page, ScreenshotOptions { format: .Jpeg, quality: 70u8, full_page: true })?
+        assert full.len() == 8u64
+        let sent = b.client.sent_frames()
+        assert sent[4] == "{\"id\":5,\"method\":\"Page.captureScreenshot\",\"sessionId\":\"S1\",\"params\":{\"format\":\"png\"}}"
+        assert sent[5].contains("Page.getLayoutMetrics")
+        assert sent[6].contains("\"format\":\"jpeg\"")
+        assert sent[6].contains("\"quality\":70")
+        assert sent[6].contains("\"captureBeyondViewport\":true")
+        assert sent[6].contains("\"height\":3000")
+    }
+}
+
+test "wait_for_selector maps found, timeout and invalid selector states" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"found\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"timeout\"}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"invalid\"}}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        b.wait_for_selector(page, "h1", 500u64)?
+        let slow: Result<(), Error> = try b.wait_for_selector(page, ".later", 500u64)
+        assert slow is .Err(Error.Timeout { .. })
+        let invalid: Result<(), Error> = try b.wait_for_selector(page, "[[", 500u64)
+        assert invalid is .Err(Error.InvalidArgument { .. })
+    }
+}
+
+test "version decodes camelCase fields" {
+    provide { std.sys.Host } {
+        let m = MockTransport.new()
+        m.on_method(
+            "Browser.getVersion",
+            "{\"protocolVersion\":\"1.3\",\"product\":\"HeadlessChrome/131.0\",\"revision\":\"@abc\",\"userAgent\":\"Mozilla/5.0\",\"jsVersion\":\"13.1\"}",
+        )
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+
+        let v = b.version()?
+        assert v.protocol_version == "1.3"
+        assert v.product == "HeadlessChrome/131.0"
+        assert v.user_agent == "Mozilla/5.0"
+        assert v.js_version == "13.1"
+    }
+}

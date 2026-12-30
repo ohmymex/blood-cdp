@@ -1,0 +1,257 @@
+namespace cdp
+
+/// Options for launching a local Chromium-based browser (Chrome, Chromium, Edge, Brave).
+@derive(Eq, Show)
+pub struct LaunchOptions {
+    /// Explicit browser binary. When `.None`, `find_browser` searches env vars, standard install
+    /// paths, and `PATH`.
+    pub executable: Option<str> = .None,
+    /// Run with `--headless=new` (default). Set `false` to watch the browser window.
+    pub headless: bool = true,
+    pub window_width: u32 = 1280u32,
+    pub window_height: u32 = 800u32,
+    /// Reuse an existing profile directory. When `.None`, a private temporary profile is created
+    /// and removed again by `Browser.close`.
+    pub user_data_dir: Option<str> = .None,
+    /// Adds `--no-sandbox` (needed when running as root inside containers).
+    pub no_sandbox: bool = false,
+    /// Extra command-line switches appended before the initial `about:blank` URL.
+    pub extra_args: Vec<str> = [],
+    /// Budget for the browser to start and write `DevToolsActivePort`.
+    pub startup_timeout_ms: u64 = 20_000u64,
+    /// Default timeout applied to every CDP command on the resulting `Browser`.
+    pub command_timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    /// Forward the browser's stderr to this process instead of discarding it.
+    pub show_browser_logs: bool = false,
+}
+
+/// Well-known absolute install locations checked by `find_browser`, in priority order.
+pub fn default_browser_candidates() -> Vec<str> {
+    [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/snap/bin/chromium",
+        "/usr/bin/microsoft-edge",
+    ]
+}
+
+/// Executable names looked up on `PATH` when no absolute candidate exists.
+pub fn path_browser_names() -> Vec<str> {
+    [
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+        "microsoft-edge",
+        "brave-browser",
+    ]
+}
+
+priv fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() { return false }
+    match try std.sys.Fs.exists(p) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+/// Resolves the browser binary: `explicit`, then `$CDP_CHROME`, `$CHROME_PATH`, `$CHROME_BIN`,
+/// then `default_browser_candidates()`, then `path_browser_names()` on `PATH`.
+pub fn find_browser(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if explicit is .Some(p) {
+        if file_exists(p) { return p.clone() }
+        fail Error.ChromeNotFound { searched: p.clone() }
+    }
+    let env_vars: Vec<str> = ["CDP_CHROME", "CHROME_PATH", "CHROME_BIN"]
+    for name in env_vars {
+        if std.sys.Env.var(name) is .Some(p) {
+            if file_exists(p) { return p }
+        }
+    }
+    for p in default_browser_candidates() {
+        if file_exists(p) { return p.clone() }
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    for dir in path_var.split(":") {
+        if dir.is_empty() { continue }
+        for exe in path_browser_names() {
+            let cand = std.path.join(dir, exe)
+            if file_exists(cand) { return cand }
+        }
+    }
+    fail Error.ChromeNotFound {
+        searched: "$$CDP_CHROME, $$CHROME_PATH, $$CHROME_BIN, standard install paths, and PATH",
+    }
+}
+
+/// Command-line switches for a clean, automation-friendly browser session.
+pub fn build_browser_args(opts: LaunchOptions, profile_dir: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--remote-debugging-port=0",
+        "--user-data-dir=$profile_dir",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-sync",
+        "--disable-popup-blocking",
+        "--disable-features=Translate,MediaRouter,OptimizationHints",
+        "--metrics-recording-only",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--mute-audio",
+        "--hide-scrollbars",
+        "--window-size=${opts.window_width},${opts.window_height}",
+    ]
+    if opts.headless { args.push("--headless=new") }
+    if opts.no_sandbox { args.push("--no-sandbox") }
+    for a in opts.extra_args {
+        args.push(a.clone())
+    }
+    args.push("about:blank")
+    args
+}
+
+/// Parses Chrome's `DevToolsActivePort` file (`<port>\n/devtools/browser/<id>\n`) into the
+/// browser WebSocket URL.
+pub fn parse_devtools_active_port(contents: str) -> Option<str> {
+    let lines = contents.lines()
+    if lines.len() < 2u64 { return .None }
+    let port_s = lines[0].trim()
+    let path = lines[1].trim()
+    if port_s.is_empty() || !path.starts_with("/devtools/") { return .None }
+    let port_opt: Option<u64> = try std.num.parse_u64(port_s)
+    let .Some(port) = port_opt else { return .None }
+    if port == 0u64 || port > 65_535u64 { return .None }
+    .Some("ws://127.0.0.1:$port$path")
+}
+
+/// Lowercase hex encoding.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let digits: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push(digits[(b >> 4u8).to_u64()])
+        out.push(digits[(b & 0x0fu8).to_u64()])
+    }
+    out
+}
+
+priv fn temp_base() -> str needs { std.sys.Env } {
+    let t = std.sys.Env.var("TMPDIR") ?? ""
+    if t.trim().is_empty() { "/tmp" } else { t }
+}
+
+/// Creates a fresh private profile directory under `$TMPDIR` (or `/tmp`).
+pub fn make_profile_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+    let bytes = try { std.sys.Random.bytes(8u64)? } catch {
+        std.os.Errno { .. } => fail Error.Io { msg: "could not read random bytes for profile name" }
+    }
+    let dir = std.path.join(temp_base(), "cdp-blood-${hex_encode(bytes)}")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail Error.Io { msg: "create profile dir $dir: $e" }
+    }
+    dir
+}
+
+/// Removes a temporary profile, trying up to 5 times because `remove_tree` can fail when browser
+/// helper processes delete their own files during the walk. Returns the last error text.
+pub fn remove_profile_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let last: str = ""
+    for _attempt in 0..5u64 {
+        match try std.sys.Fs.remove_tree(dir) {
+            .Ok(_) => return .None,
+            .Err(e) => { last = "$e" }
+        }
+    }
+    .Some(last)
+}
+
+priv fn exit_text(x: std.sys.Exit) -> str {
+    match x {
+        .Code { code } => "exit code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown exit status",
+    }
+}
+
+/// Polls for `DevToolsActivePort`, using the child's own exit wait as the sleep between polls so
+/// an early browser crash fails fast instead of waiting out the whole budget.
+pub fn wait_devtools_url(mut child: std.sys.IoChild, port_file: str, timeout_ms: u64) -> str needs {
+    std.sys.Fs,
+    std.sys.Clock,
+} fails { Error } {
+    let deadline = deadline_after(timeout_ms)
+    loop {
+        if file_exists(port_file) {
+            let read_res: Option<str> = try std.sys.Fs.read_text(port_file)
+            if read_res is .Some(txt) {
+                if parse_devtools_active_port(txt) is .Some(url) { return url }
+            }
+        }
+        let polled = try { child.wait_within(50_000_000u64)? } catch {
+            e => fail Error.LaunchFailed { msg: "waiting on browser process: $e" }
+        }
+        if polled is .Some(x) {
+            fail Error.LaunchFailed { msg: "browser exited during startup (${exit_text(x)})" }
+        }
+        if remaining_ms(deadline) == 0u64 {
+            fail Error.DiscoveryFailed { msg: "DevToolsActivePort not written within ${timeout_ms}ms at $port_file" }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct VersionEndpoint {
+    @std.Json(rename_all: "camelCase") web_socket_debugger_url: str = "",
+    browser: str = "",
+}
+
+/// Resolves a browser WebSocket URL from an already-running browser started with
+/// `--remote-debugging-port=<port>` by reading `http://<endpoint>/json/version`.
+/// `endpoint` may be `127.0.0.1:9222` or a full `http://...` URL.
+pub fn discover_ws_url(endpoint: str) -> str needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    let base = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+        endpoint.clone()
+    } else {
+        "http://$endpoint"
+    }
+    let trimmed = if base.ends_with("/") { base[0..base.len() - 1u64].clone() } else { base }
+    let url = "$trimmed/json/version"
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let info = try {
+        provide { http.ClientFetch(cfg) } {
+            http.Client.execute(http.ClientRequest.get(url))?.filter_status_ok()?.json<VersionEndpoint>()?
+        }
+    } catch {
+        e => fail Error.DiscoveryFailed { msg: "GET $url: ${e.describe()}" }
+    }
+    if info.web_socket_debugger_url.is_empty() {
+        fail Error.DiscoveryFailed { msg: "$url returned no webSocketDebuggerUrl" }
+    }
+    info.web_socket_debugger_url.clone()
+}

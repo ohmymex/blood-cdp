@@ -1,0 +1,381 @@
+namespace cdp
+
+/// Configuration for dialing a CDP WebSocket endpoint (`ws://127.0.0.1:...` or remote `wss://...`).
+/// Defaults allow loopback cleartext connections and messages up to 64 MiB, which covers the
+/// Base64 payload of typical full-page screenshots and PDFs.
+@derive(Copy, Eq, Show)
+pub struct DialOptions {
+    pub connect_timeout_ms: u64 = 10_000u64,
+    pub allow_insecure: bool = true,
+    pub allow_private_ips: bool = true,
+    pub max_frame_bytes: u64 = 33_554_432u64,
+    pub max_message_bytes: u64 = 67_108_864u64,
+}
+
+/// Declarative reply rule for `MockTransport`.
+@derive(Eq, Show)
+pub struct MockRule {
+    pub method: str,
+    pub session_id: Option<str> = .None,
+    pub result_json: str = "{}",
+    pub error_code: Option<i64> = .None,
+    pub error_message: str = "",
+    pub post_event_method: Option<str> = .None,
+    pub post_event_params: str = "{}",
+    pub once: bool = false,
+    pub used: bool = false,
+}
+
+/// Deterministic offline CDP transport double for unit and integration tests without Chrome.
+/// Records every outgoing JSON-RPC frame in `sent` and either plays back manually queued
+/// `incoming` frames or synthesizes replies from registered `MockRule`s.
+pub struct MockTransport {
+    pub sent: Vec<str>,
+    pub incoming: Vec<str>,
+    pub rx_cursor: u64,
+    pub rules: Vec<MockRule>,
+    pub closed: bool,
+}
+
+pub fn MockTransport.new() -> MockTransport {
+    MockTransport {
+        sent: [],
+        incoming: [],
+        rx_cursor: 0u64,
+        rules: [],
+        closed: false,
+    }
+}
+
+/// Enqueues a raw JSON text frame to be delivered on the next `recv_text`.
+pub fn MockTransport.push_incoming(mut m: MockTransport, frame: str) {
+    m.incoming.push(frame.clone())
+}
+
+/// Registers a reusable reply rule matching any command with `method`.
+pub fn MockTransport.on_method(mut m: MockTransport, method: str, result_json: str) {
+    m.rules.push(MockRule {
+        method: method.clone(),
+        result_json: result_json.clone(),
+    })
+}
+
+/// Registers a one-shot reply rule matching `method` once in FIFO order.
+pub fn MockTransport.on_method_once(mut m: MockTransport, method: str, result_json: str) {
+    m.rules.push(MockRule {
+        method: method.clone(),
+        result_json: result_json.clone(),
+        once: true,
+    })
+}
+
+/// Registers a reply rule that returns a CDP JSON-RPC protocol error.
+pub fn MockTransport.on_method_error(mut m: MockTransport, method: str, code: i64, message: str) {
+    m.rules.push(MockRule {
+        method: method.clone(),
+        error_code: .Some(code),
+        error_message: message.clone(),
+    })
+}
+
+/// Registers a reply rule that also emits `event` right after the response (for example
+/// `Page.navigate` triggering `Page.loadEventFired`). The emitted event carries the request's
+/// `sessionId`; `event.session_id` is ignored.
+pub fn MockTransport.on_method_with_event(mut m: MockTransport, method: str, result_json: str, event: CdpEvent) {
+    m.rules.push(MockRule {
+        method: method.clone(),
+        result_json: result_json.clone(),
+        post_event_method: .Some(event.method.clone()),
+        post_event_params: event.params_json.clone(),
+    })
+}
+
+priv fn build_mock_event_frame(method: str, session_id: Option<str>, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("{\"method\":")
+    out.push_str(json_quote(method))
+    if session_id is .Some(sid) {
+        if !sid.is_empty() {
+            out.push_str(",\"sessionId\":")
+            out.push_str(json_quote(sid))
+        }
+    }
+    out.push_str(",\"params\":")
+    let trimmed = params_json.trim()
+    out.push_str(if trimmed.is_empty() { "{}" } else { trimmed })
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn build_mock_response_frame(
+    id: u64,
+    session_id: Option<str>,
+    result_json: str,
+    error_code: Option<i64>,
+    error_message: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    if session_id is .Some(sid) {
+        if !sid.is_empty() {
+            out.push_str(",\"sessionId\":")
+            out.push_str(json_quote(sid))
+        }
+    }
+    if error_code is .Some(code) {
+        out.push_str(",\"error\":{\"code\":")
+        out.push_i64(code)
+        out.push_str(",\"message\":")
+        out.push_str(json_quote(error_message))
+        out.push_byte('}')
+    } else {
+        out.push_str(",\"result\":")
+        let trimmed = result_json.trim()
+        out.push_str(if trimmed.is_empty() { "{}" } else { trimmed })
+    }
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn MockTransport.apply_rules(mut m: MockTransport, raw_req: str) {
+    let root = std.json.Cursor.new(raw_req)
+    let id_opt: Option<u64> = try { root.opt_u64("id")? } catch { std.json.Bad { .. } => .None }
+    let method_opt: Option<str> = try { root.opt_str("method")? } catch { std.json.Bad { .. } => .None }
+    let sid_opt: Option<str> = try { root.opt_str("sessionId")? } catch { std.json.Bad { .. } => .None }
+    let .Some(id) = id_opt else { return }
+    let .Some(method) = method_opt else { return }
+
+    let matched_idx: Option<u64> = .None
+    for idx in 0..m.rules.len() {
+        let r = m.rules[idx]
+        if r.once && r.used { continue }
+        if r.method != method { continue }
+        if r.session_id is .Some(want_sid) {
+            match sid_opt {
+                .Some(got_sid) if got_sid == want_sid => (),
+                _ => continue,
+            }
+        }
+        matched_idx = .Some(idx)
+        break
+    }
+
+    let .Some(idx) = matched_idx else { return }
+    let rule = m.rules[idx].clone()
+    if rule.once {
+        m.rules[idx].used = true
+    }
+
+    m.incoming.push(build_mock_response_frame(
+        id,
+        sid_opt,
+        rule.result_json,
+        rule.error_code,
+        rule.error_message,
+    ))
+    if rule.post_event_method is .Some(ev_m) {
+        m.incoming.push(build_mock_event_frame(ev_m, sid_opt, rule.post_event_params))
+    }
+}
+
+priv fn map_ws_error(e: http.WsConnError, timeout_ms: u64, op: str) -> Error {
+    match e {
+        .Transport(.Timeout {}) => Error.Timeout { what: op.clone(), timeout_ms },
+        .Transport(.Cancelled {}) => Error.Closed { why: "cancelled during $op" },
+        _ => Error.Transport { msg: "$op: $e" },
+    }
+}
+
+/// Structurally linear CDP WebSocket transport: either a live RFC 6455 `http.WsConn` or a
+/// deterministic offline `MockTransport`.
+/// Must be consumed by `Transport.close` or `Transport.abort`.
+pub enum Transport {
+    Live(http.WsConn),
+    Mock(MockTransport),
+}
+
+/// Opens a live RFC 6455 WebSocket connection to a CDP endpoint (`ws://...` or `wss://...`).
+pub fn Transport.connect(url: str, opts: DialOptions) -> Transport needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { Error } {
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: opts.allow_insecure,
+        allow_private_ips: opts.allow_private_ips,
+        connect_timeout_ms: opts.connect_timeout_ms,
+        client: http.WsClientConfig {
+            max_frame_bytes: opts.max_frame_bytes,
+            max_message_bytes: opts.max_message_bytes,
+            max_header_bytes: 32_768u64,
+            auto_pong: true,
+        },
+    }
+    let conn = try {
+        http.WsConn.connect(url, [], .None, dial_cfg)?
+    } catch {
+        e => fail map_ws_error(e, opts.connect_timeout_ms, "ws connect $url")
+    }
+    .Live(move conn)
+}
+
+/// Wraps a `MockTransport` as a `Transport` for offline deterministic tests.
+pub fn Transport.from_mock(move mock: MockTransport) -> Transport {
+    .Mock(move mock)
+}
+
+/// Whether the transport is currently open.
+pub fn Transport.is_open(t: Transport) -> bool {
+    match t {
+        .Live(conn) => conn.phase() == .Open,
+        .Mock(m) => !m.closed,
+    }
+}
+
+/// Returns a copy of every outgoing frame recorded by a `MockTransport` (empty for `Live`).
+pub fn Transport.mock_sent(t: Transport) -> Vec<str> {
+    match t {
+        .Live(_) => [],
+        .Mock(m) => m.sent.clone(),
+    }
+}
+
+priv fn live_send(mut conn: http.WsConn, text: str, timeout_ms: u64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    try {
+        conn.send_text(text, deadline)?
+    } catch {
+        e => fail map_ws_error(e, timeout_ms, "ws send")
+    }
+}
+
+priv fn live_recv(mut conn: http.WsConn, timeout_ms: u64) -> Option<str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let ev_opt = try {
+            conn.next_event(deadline)?
+        } catch {
+            e => fail map_ws_error(e, timeout_ms, "ws recv")
+        }
+        let .Some(ev) = ev_opt else { return .None }
+        match move ev {
+            .Message(.Text(s)) => return .Some(move s),
+            .Message(.Binary(bs)) => {
+                let txt = try { std.text.from_utf8(bs)? } catch {
+                    std.Malformed { .. } => fail Error.Json { msg: "non-UTF8 binary CDP frame" }
+                }
+                return .Some(move txt)
+            }
+            .Ping(_) | .Pong(_) | .Opened { .. } => continue,
+            .Closed(_) => return .None,
+        }
+    }
+}
+
+priv fn mock_send(mut m: MockTransport, text: str) fails { Error } {
+    if m.closed {
+        fail Error.Closed { why: "mock transport already closed" }
+    }
+    m.sent.push(text.clone())
+    m.apply_rules(text)
+}
+
+priv fn mock_recv(mut m: MockTransport, timeout_ms: u64) -> Option<str> fails { Error } {
+    if m.rx_cursor < m.incoming.len() {
+        let frame = m.incoming[m.rx_cursor].clone()
+        m.rx_cursor += 1u64
+        return .Some(move frame)
+    }
+    if m.closed {
+        return .None
+    }
+    fail Error.Timeout { what: "mock incoming frame", timeout_ms }
+}
+
+/// Sends one UTF-8 text frame over the transport within `timeout_ms`.
+pub fn Transport.send_text(mut t: Transport, text: str, timeout_ms: u64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    match move t {
+        .Live(conn) => {
+            let res = try live_send(mut conn, text, timeout_ms)
+            t = .Live(move conn)
+            if res is .Err(e) { fail e }
+        }
+        .Mock(m) => {
+            let res = try mock_send(mut m, text)
+            t = .Mock(move m)
+            if res is .Err(e) { fail e }
+        }
+    }
+}
+
+/// Waits for and returns the next UTF-8 text frame before `timeout_ms` expires.
+/// Returns `.None` on clean peer close, and fails `Error.Timeout` when `timeout_ms` elapses.
+pub fn Transport.recv_text(mut t: Transport, timeout_ms: u64) -> Option<str> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    match move t {
+        .Live(conn) => {
+            let res = try live_recv(mut conn, timeout_ms)
+            t = .Live(move conn)
+            match move res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        .Mock(m) => {
+            let res = try mock_recv(mut m, timeout_ms)
+            t = .Mock(move m)
+            match move res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+/// Performs a graceful WebSocket close handshake (or drops a `MockTransport`).
+pub fn Transport.close(move t: Transport, timeout_ms: u64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    match move t {
+        .Live(conn) => http.WsConn.close(move conn, http.WsClose.normal(), timeout_ms),
+        .Mock(_) => (),
+    }
+}
+
+/// Immediately drops the underlying socket without a close handshake.
+pub fn Transport.abort(move t: Transport) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    match move t {
+        .Live(conn) => http.WsConn.abort(move conn),
+        .Mock(_) => (),
+    }
+}

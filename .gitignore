@@ -1,0 +1,6 @@
+.blood/
+examples/*/.blood/
+examples/*/demo
+*.png
+*.pdf
+.DS_Store

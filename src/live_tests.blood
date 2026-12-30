@@ -1,0 +1,84 @@
+namespace cdp
+
+priv fn live_close(move b: Browser) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Fs,
+} {
+    let res = try Browser.close(move b)
+    assert res.is_ok()
+}
+
+priv fn percent_encode(s: str) -> str {
+    let hex: Vec<str> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    let out = ""
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        if plain {
+            out.push(ascii_str(c))
+            continue
+        }
+        out.push("%")
+        out.push(hex[(c >> 4u8).to_u64()])
+        out.push(hex[(c & 0x0fu8).to_u64()])
+    }
+    out
+}
+
+// Runs only with CDP_LIVE=1 because it launches a real Chromium-based browser.
+test "live: launch, navigate, type, click, read, screenshot and pdf" {
+    provide { cdp.Host } {
+        if std.sys.Env.var("CDP_LIVE") is .None { return }
+        let b = Browser.launch(LaunchOptions {})?
+        defer live_close(move b)
+        assert b.owns_process()
+
+        let v = b.version()?
+        assert v.product.contains("Chrome") || v.product.contains("Edg")
+
+        let page = b.new_page()?
+        let html = "<title>Blood CDP</title><h1>Hello Blood</h1><input id=q><button id=go onclick=\"document.querySelector('h1').innerText = 'clicked:' + document.querySelector('#q').value\">Go</button>"
+        let nav = b.goto(page, "data:text/html;charset=utf-8,${percent_encode(html)}")?
+        assert nav.loader_id is .Some(_)
+        assert b.title(page)? == "Blood CDP"
+
+        b.wait_for_selector(page, "#go", 3_000u64)?
+        b.type_text(page, "#q", "darah")?
+        b.click(page, "#go")?
+        assert b.text_of(page, "h1")? == "clicked:darah"
+        assert b.attribute(page, "#q", "id")? == .Some("q")
+
+        let shot = b.screenshot(page, ScreenshotOptions {})?
+        assert shot.len() > 100u64
+        assert shot[0] == 0x89u8
+        let pdf = b.pdf(page, PdfOptions {})?
+        assert pdf.len() > 100u64
+        assert pdf[0] == '%'
+        assert pdf[1] == 'P'
+
+        b.close_page(page)?
+    }
+}
+
+// Runs only with CDP_ENDPOINT=host:port pointing at a browser started with
+// --remote-debugging-port. Closing must leave that external browser running.
+test "live: connect_endpoint attaches to a running browser without owning it" {
+    provide { cdp.Host } {
+        if std.sys.Env.var("CDP_ENDPOINT") is .None { return }
+        let endpoint = std.sys.Env.var("CDP_ENDPOINT") ?? ""
+        let b = Browser.connect_endpoint(endpoint)?
+        defer live_close(move b)
+        assert !b.owns_process()
+        assert b.ws_url.starts_with("ws://")
+
+        let page = b.new_page()?
+        let _ = b.goto(page, "data:text/html,%3Ctitle%3Eattached%3C%2Ftitle%3E")?
+        assert b.title(page)? == "attached"
+        b.close_page(page)?
+    }
+}
