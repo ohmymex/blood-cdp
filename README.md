@@ -1,8 +1,15 @@
 # blood-cdp
 
+[![CI](https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml/badge.svg)](https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml)
+
 Drive Chrome, Chromium, Edge, or Brave from [Blood](https://blood-lang.org) over the Chrome DevTools Protocol: launch a headless browser, open pages, run JavaScript, click and type with real input events, and capture screenshots or PDFs.
 
 Written in Blood on top of the standard `http` package's RFC 6455 WebSocket client. The package declares no FFI.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <img alt="A Blood program calls cdp.Browser; cdp.Client sends JSON-RPC over one WebSocket to Chrome, which runs in its own process group with one session per page. Launch spawns Chrome with a temporary profile and waits for DevToolsActivePort; close reaps or kills the group and removes the profile." src="docs/assets/architecture-light.svg" width="100%">
+</picture>
 
 ```blood
 namespace app
@@ -44,8 +51,6 @@ blood pkg add github:ohmymex/blood-cdp@v0.1.0 --name cdp
 ```
 
 `--name cdp` is required because Blood derives the package name from the repository name, and `blood-cdp` is not a valid package name.
-
-The repository is private for now. Blood fetches Git dependencies over `https://` only, so an SSH key is not enough: set up an HTTPS credential helper that can read the repository, for example `gh auth setup-git`.
 
 `blood pkg add` prints the `Grant` lines your manifest needs for `cdp`'s transitive `http` dependencies. Paste them into `package.blood` (or `workspace.blood`), then run `blood pkg lock`.
 
@@ -127,7 +132,9 @@ blood build cdp_scrape.main -o ./examples/scrape/demo
 ./examples/scrape/demo https://example.com/ shot.png
 ```
 
-`examples/scrape` is a separate workspace member, so the library package has no `main`.
+On Linux hosts where Chrome's sandbox cannot start (Ubuntu 24.04 CI runners, many containers), add `CDP_NO_SANDBOX=1` to the live run and the example. CI runs these steps on `ubuntu-24.04` and `macos-15`; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+`examples/scrape` is a separate workspace member, so the library package has no `main`. The diagram above comes from `docs/assets/architecture.py`.
 
 ## Design notes
 
@@ -141,9 +148,9 @@ blood build cdp_scrape.main -o ./examples/scrape/demo
 
 - Chromium-based browsers only. Firefox's WebDriver BiDi is a different protocol.
 - No helpers yet for request interception (`Fetch` domain), downloads, file uploads, or iframe sessions; use `b.call_page` for those.
-- Tested on macOS (arm64) with Chrome 159. Linux should work through the same code paths but has not been run. Windows is untested.
+- Run locally on macOS (arm64) with Chrome 159. CI is set up for `ubuntu-24.04` (x86-64) and `macos-15`. Windows is untested.
 - Blood's TLS stack is pre-alpha and unaudited. Local `ws://127.0.0.1` connections from `launch` do not use it; `wss://` endpoints and `connect_endpoint` over `https://` do.
 
 ## License
 
-MIT
+MIT. See [SECURITY.md](SECURITY.md) for how to report vulnerabilities and [CHANGELOG.md](CHANGELOG.md) for release notes.
