@@ -3,4 +3,5 @@ examples/*/.blood/
 examples/*/demo
 *.png
 *.pdf
+__pycache__/
 .DS_Store
