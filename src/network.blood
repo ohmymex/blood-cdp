@@ -1,0 +1,299 @@
+namespace cdp
+
+/// Single HTTP header name/value pair used by `Network.responseReceived` and
+/// `Network.setExtraHTTPHeaders`.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+/// Decoded `Network.responseReceived` event payload.
+@derive(Eq, Show)
+pub struct NetworkResponse {
+    pub request_id: str,
+    pub loader_id: Option<str> = .None,
+    pub resource_type: str = "",
+    pub url: str,
+    pub status: u64,
+    pub status_text: str = "",
+    pub mime_type: str = "",
+    pub headers: Vec<HttpHeader> = [],
+    pub from_disk_cache: bool = false,
+    pub from_service_worker: bool = false,
+    pub timestamp: f64 = 0.0,
+}
+
+/// Case-insensitive ASCII lookup across `r.headers`.
+pub fn NetworkResponse.header(r: NetworkResponse, name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    for h in r.headers {
+        if std.text.ascii_lower_str(h.name) == want {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Result of `Network.getResponseBody`.
+///
+/// Chromium returns raw text when `base64_encoded` is `false` and standard Base64 when it is
+/// `true`; use `bytes()` or `text()` instead of reading `data` directly if both cases can happen.
+@derive(Eq, Show)
+pub struct ResponseBody {
+    pub data: str,
+    pub base64_encoded: bool = false,
+}
+
+/// Decodes the response body into raw bytes, unwrapping Base64 when `base64_encoded` is `true`.
+pub fn ResponseBody.bytes(r: ResponseBody) -> Vec<u8> fails { Error } {
+    if r.base64_encoded {
+        return decode_base64(r.data)?
+    }
+    std.bytes.of_str(r.data)
+}
+
+/// Returns the response body as UTF-8 text, decoding Base64 first when `base64_encoded` is `true`.
+pub fn ResponseBody.text(r: ResponseBody) -> str fails { Error } {
+    if !r.base64_encoded {
+        return r.data.clone()
+    }
+    let decoded = decode_base64(r.data)?
+    try {
+        std.text.from_utf8(decoded)?
+    } catch {
+        std.Malformed { .. } => fail Error.Json { msg: "response body is not valid UTF-8" }
+    }
+}
+
+/// Arguments for `Network.deleteCookies`. CDP requires either `url` or `domain`.
+@derive(Eq, Show)
+pub struct DeleteCookieOptions {
+    pub name: str,
+    pub url: Option<str> = .None,
+    pub domain: Option<str> = .None,
+    pub path: Option<str> = .None,
+}
+
+/// Parses a JSON object mapping header names to values (strings, or raw JSON for other types).
+pub fn parse_headers(c: std.json.Cursor) -> Vec<HttpHeader> fails { Error } {
+    let out: Vec<HttpHeader> = []
+    let it = c
+    loop {
+        let field_opt = try { it.next_field()? } catch {
+            e => fail Error.Json { msg: "headers: ${e.format()}" }
+        }
+        let .Some(f) = field_opt else { break }
+        let name = try {
+            std.text.from_utf8_slice(f.key_raw)?
+        } catch {
+            std.Malformed { .. } => fail Error.Json { msg: "non-UTF8 bytes in header name" }
+        }
+        let kind = try { f.value.kind()? } catch {
+            e => fail Error.Json { msg: "header '$name': ${e.format()}" }
+        }
+        let value = match kind {
+            .Str => try { f.value.as_str()? } catch {
+                e => fail Error.Json { msg: "header '$name': ${e.format()}" }
+            },
+            _ => json_cursor_raw_str(f.value)?,
+        }
+        out.push(HttpHeader { name, value })
+    }
+    out
+}
+
+/// Parses the `params` JSON of a `Network.responseReceived` event.
+pub fn parse_network_response(params_json: str) -> NetworkResponse fails { Error } {
+    let root = std.json.Cursor.new(params_json)
+    let resp = jfield(root, "response")?
+    let headers = match jopt_field(resp, "headers")? {
+        .Some(hc) => parse_headers(hc)?,
+        .None => [],
+    }
+    NetworkResponse {
+        request_id: jstr(root, "requestId")?,
+        loader_id: jopt_str(root, "loaderId")?,
+        resource_type: (jopt_str(root, "type")?) ?? "",
+        url: jstr(resp, "url")?,
+        status: (jopt_u64(resp, "status")?) ?? 0u64,
+        status_text: (jopt_str(resp, "statusText")?) ?? "",
+        mime_type: (jopt_str(resp, "mimeType")?) ?? "",
+        headers,
+        from_disk_cache: (jopt_bool(resp, "fromDiskCache")?) ?? false,
+        from_service_worker: (jopt_bool(resp, "fromServiceWorker")?) ?? false,
+        timestamp: (jopt_f64(root, "timestamp")?) ?? 0.0,
+    }
+}
+
+/// Parses the result of `Network.getResponseBody`.
+pub fn parse_response_body(raw: str) -> ResponseBody fails { Error } {
+    let root = std.json.Cursor.new(raw)
+    ResponseBody {
+        data: (jopt_str(root, "body")?) ?? "",
+        base64_encoded: (jopt_bool(root, "base64Encoded")?) ?? false,
+    }
+}
+
+priv fn response_matches_url(params_json: str, url_contains: str) -> bool fails { Error } {
+    if url_contains.is_empty() { return true }
+    let root = std.json.Cursor.new(params_json)
+    let resp = jfield(root, "response")?
+    jstr(resp, "url")?.contains(url_contains)
+}
+
+/// Waits up to `timeout_ms` for a `Network.responseReceived` event whose URL contains
+/// `url_contains` (`""` matches any response). Call `enable_network` first.
+///
+/// Non-matching events remain buffered so callers can inspect or wait on them later.
+pub fn Browser.wait_response(mut b: Browser, page: Page, url_contains: str, timeout_ms: u64) -> NetworkResponse needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let ev = b.client.wait_event_matching("Network.responseReceived", page.session(), timeout_ms) { ev =>
+        response_matches_url(ev.params_json, url_contains)?
+    }?
+    parse_network_response(ev.params_json)?
+}
+
+/// Drains and parses every buffered `Network.responseReceived` event for `page`, oldest first.
+pub fn Browser.drain_responses(mut b: Browser, page: Page) -> Vec<NetworkResponse> fails { Error } {
+    let events = b.client.drain_events("Network.responseReceived", page.session())
+    let out: Vec<NetworkResponse> = []
+    for ev in events {
+        out.push(parse_network_response(ev.params_json)?)
+    }
+    out
+}
+
+/// Waits up to `timeout_ms` for `request_id` to finish loading, returning `encodedDataLength`.
+/// Fails immediately if `Network.loadingFailed` arrives for the same request.
+pub fn Browser.wait_loading_finished(mut b: Browser, page: Page, request_id: str, timeout_ms: u64) -> f64 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if request_id.is_empty() {
+        fail Error.InvalidArgument { msg: "request_id cannot be empty" }
+    }
+    let ev = b.client.wait_event_matching("", page.session(), timeout_ms) { ev =>
+        if ev.method != "Network.loadingFinished" && ev.method != "Network.loadingFailed" {
+            return false
+        }
+        let root = std.json.Cursor.new(ev.params_json)
+        match jopt_str(root, "requestId")? {
+            .Some(rid) => rid == request_id,
+            .None => false,
+        }
+    }?
+    let root = std.json.Cursor.new(ev.params_json)
+    if ev.method == "Network.loadingFailed" {
+        let reason = (jopt_str(root, "errorText")?) ?? "unknown error"
+        fail Error.Transport { msg: "network request $request_id failed: $reason" }
+    }
+    (jopt_f64(root, "encodedDataLength")?) ?? 0.0
+}
+
+/// Fetches the body of a completed network request via `Network.getResponseBody`.
+///
+/// For streaming or large responses, call `wait_loading_finished` first so Chromium has finished
+/// buffering the payload.
+pub fn Browser.response_body(mut b: Browser, page: Page, request_id: str) -> ResponseBody needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if request_id.is_empty() {
+        fail Error.InvalidArgument { msg: "request_id cannot be empty" }
+    }
+    let params = "{\"requestId\":${json_quote(request_id)}}"
+    let raw = b.client.call("Network.getResponseBody", params, page.session())?
+    parse_response_body(raw)?
+}
+
+/// Sends extra HTTP headers on every subsequent request made by `page`.
+/// Pass an empty slice to clear previously configured extra headers.
+pub fn Browser.set_extra_headers(mut b: Browser, page: Page, headers: Vec<HttpHeader>) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let body = "{\"headers\":{"
+    let first = true
+    for h in headers {
+        if h.name.trim().is_empty() {
+            fail Error.InvalidArgument { msg: "header name cannot be empty" }
+        }
+        if !first {
+            body.push(",")
+        }
+        first = false
+        body.push(json_quote(h.name))
+        body.push(":")
+        body.push(json_quote(h.value))
+    }
+    body.push("}}")
+    let _ = b.client.call("Network.setExtraHTTPHeaders", body, page.session())?
+}
+
+/// Blocks requests matching any wildcard pattern (for example `"*.png"` or `"*.woff2"`).
+/// Requires `enable_network` to be active; pass an empty slice to stop blocking.
+pub fn Browser.block_urls(mut b: Browser, page: Page, patterns: Vec<str>) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let body = "{\"urls\":["
+    for i in 0..patterns.len() {
+        if i > 0u64 {
+            body.push(",")
+        }
+        body.push(json_quote(patterns[i]))
+    }
+    body.push("]}")
+    let _ = b.client.call("Network.setBlockedURLs", body, page.session())?
+}
+
+/// Deletes matching cookies via `Network.deleteCookies`. Requires `name` and either `url` or
+/// `domain`.
+pub fn Browser.delete_cookie(mut b: Browser, page: Page, opts: DeleteCookieOptions) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if opts.name.is_empty() {
+        fail Error.InvalidArgument { msg: "cookie name cannot be empty" }
+    }
+    if opts.url is .None && opts.domain is .None {
+        fail Error.InvalidArgument { msg: "delete_cookie requires either url or domain" }
+    }
+    let body = "{\"name\":${json_quote(opts.name)}"
+    if opts.url is .Some(u) {
+        body.push(",\"url\":${json_quote(u)}")
+    }
+    if opts.domain is .Some(d) {
+        body.push(",\"domain\":${json_quote(d)}")
+    }
+    if opts.path is .Some(p) {
+        body.push(",\"path\":${json_quote(p)}")
+    }
+    body.push("}")
+    let _ = b.client.call("Network.deleteCookies", body, page.session())?
+}
+
+/// Clears all browser cookies visible in the browser context via `Network.clearBrowserCookies`.
+pub fn Browser.clear_cookies(mut b: Browser, page: Page) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let _ = b.client.call("Network.clearBrowserCookies", "{}", page.session())?
+}
