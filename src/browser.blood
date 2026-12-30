@@ -496,6 +496,77 @@ pub fn Browser.wait_for_selector(mut b: Browser, page: Page, selector: str, time
     fail Error.Timeout { what: "selector $selector", timeout_ms }
 }
 
+/// Waits until `location.href` contains `url_contains`, polling inside the page.
+pub fn Browser.wait_for_url(mut b: Browser, page: Page, url_contains: str, timeout_ms: u64) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if url_contains.is_empty() {
+        fail Error.InvalidArgument { msg: "url_contains cannot be empty" }
+    }
+    let js = "new Promise((resolve) => { const needle = ${json_quote(url_contains)}; const deadline = Date.now() + $timeout_ms; const tick = () => { if (location.href.includes(needle)) { resolve('found'); return; } if (Date.now() >= deadline) { resolve('timeout'); return; } setTimeout(tick, 50); }; tick(); })"
+    let raw = b.client.call_with_timeout("Runtime.evaluate", evaluate_params(js), page.session(), timeout_ms + 5_000u64)?
+    let state = decode_json<str>(parse_evaluate_result(raw)?)?
+    if state == "found" { return }
+    fail Error.Timeout { what: "url containing $url_contains", timeout_ms }
+}
+
+/// Polls `expression` (sync or async) inside the page until it evaluates truthy, returning the
+/// winning value as JSON text.
+pub fn Browser.wait_for_function(mut b: Browser, page: Page, expression: str, timeout_ms: u64) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if expression.trim().is_empty() {
+        fail Error.InvalidArgument { msg: "expression cannot be empty" }
+    }
+    let js = "new Promise((resolve, reject) => { const deadline = Date.now() + $timeout_ms; const tick = async () => { try { const v = await Promise.resolve($expression); if (v) { resolve({ ok: true, value: v }); return; } } catch (e) { reject(e); return; } if (Date.now() >= deadline) { resolve({ ok: false }); return; } setTimeout(tick, 50); }; tick(); })"
+    let raw = b.client.call_with_timeout("Runtime.evaluate", evaluate_params(js), page.session(), timeout_ms + 5_000u64)?
+    let json = parse_evaluate_result(raw)?
+    let c = std.json.Cursor.new(json)
+    if !((jopt_bool(c, "ok")?) ?? false) {
+        fail Error.Timeout { what: "function $expression", timeout_ms }
+    }
+    match jopt_field(c, "value")? {
+        .Some(vc) => json_cursor_raw_str(vc)?,
+        .None => "true",
+    }
+}
+
+/// Registers JavaScript that runs on every new document before page scripts execute, returning
+/// the identifier accepted by `remove_init_script`.
+pub fn Browser.add_init_script(mut b: Browser, page: Page, source: str) -> str needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if source.trim().is_empty() {
+        fail Error.InvalidArgument { msg: "init script source cannot be empty" }
+    }
+    let params = "{\"source\":${json_quote(source)}}"
+    let raw = b.client.call("Page.addScriptToEvaluateOnNewDocument", params, page.session())?
+    jstr(std.json.Cursor.new(raw), "identifier")?
+}
+
+/// Removes a script previously registered with `add_init_script`.
+pub fn Browser.remove_init_script(mut b: Browser, page: Page, identifier: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if identifier.is_empty() {
+        fail Error.InvalidArgument { msg: "init script identifier cannot be empty" }
+    }
+    let params = "{\"identifier\":${json_quote(identifier)}}"
+    let _ = b.client.call("Page.removeScriptToEvaluateOnNewDocument", params, page.session())?
+}
+
 /// `innerText` of the first element matching `selector`.
 pub fn Browser.text_of(mut b: Browser, page: Page, selector: str) -> str needs {
     std.sys.Net,
@@ -572,6 +643,50 @@ pub fn Browser.click(mut b: Browser, page: Page, selector: str) needs {
     let _ = b.client.call("Input.dispatchMouseEvent", mouse_event_params("mouseMoved", x, y, 0u64), page.session())?
     let _ = b.client.call("Input.dispatchMouseEvent", mouse_event_params("mousePressed", x, y, 1u64), page.session())?
     let _ = b.client.call("Input.dispatchMouseEvent", mouse_event_params("mouseReleased", x, y, 1u64), page.session())?
+}
+
+/// Moves the mouse over the center of the first element matching `selector`.
+pub fn Browser.hover(mut b: Browser, page: Page, selector: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let (x, y) = element_center(mut b, page, selector)?
+    let _ = b.client.call("Input.dispatchMouseEvent", mouse_event_params("mouseMoved", x, y, 0u64), page.session())?
+}
+
+/// Scrolls the first element matching `selector` into the center of the viewport.
+pub fn Browser.scroll_into_view(mut b: Browser, page: Page, selector: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return false; el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); return true; })()"
+    if !b.evaluate_bool(page, js)? {
+        fail Error.ElementNotFound { selector: selector.clone() }
+    }
+}
+
+/// Selects the option whose `value` equals `value` on a `<select>` element and dispatches
+/// bubbling `input` and `change` events.
+pub fn Browser.select_option(mut b: Browser, page: Page, selector: str, value: str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return 'missing'; if (el.tagName !== 'SELECT') return 'not_select'; const val = ${json_quote(value)}; const has = Array.from(el.options).some((o) => o.value === val); if (!has) return 'no_option'; el.value = val; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return 'ok'; })()"
+    let state = b.evaluate_str(page, js)?
+    if state == "ok" { return }
+    if state == "missing" {
+        fail Error.ElementNotFound { selector: selector.clone() }
+    }
+    if state == "not_select" {
+        fail Error.InvalidArgument { msg: "element matching '$selector' is not a <select>" }
+    }
+    fail Error.InvalidArgument { msg: "option value '$value' not found in '$selector'" }
 }
 
 /// Focuses the first element matching `selector` and inserts `text` as if typed or pasted.

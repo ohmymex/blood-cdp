@@ -152,6 +152,36 @@ test "live: console messages, uncaught errors, dialogs and download behavior" {
     }
 }
 
+// Runs only with CDP_LIVE=1 because it launches a real Chromium-based browser.
+test "live: init scripts, wait_for_url, wait_for_function, hover, scroll and select" {
+    provide { cdp.Host } {
+        if std.sys.Env.var("CDP_LIVE") is .None { return }
+        let b = Browser.launch(live_options())?
+        defer live_close(move b)
+        let page = b.new_page()?
+
+        let id = b.add_init_script(page, "window.__boot = 'yes'")?
+        let html = "<title>erg</title><button id=h onmouseenter=\"this.dataset.over='1'\">Hover</button><select id=s onchange=\"document.title=this.value\"><option value=a>A</option><option value=b>B</option></select><div id=spacer style='height:1200px'></div><div id=end>end</div>"
+        let _ = b.goto(page, "data:text/html;charset=utf-8,${percent_encode(html)}")?
+        b.wait_for_url(page, "data:text/html", 3_000u64)?
+        assert b.wait_for_function(page, "window.__boot", 3_000u64)? == "\"yes\""
+
+        b.hover(page, "#h")?
+        assert b.attribute(page, "#h", "data-over")? == .Some("1")
+
+        b.select_option(page, "#s", "b")?
+        assert b.title(page)? == "b"
+
+        b.scroll_into_view(page, "#end")?
+        b.remove_init_script(page, id)?
+
+        let _ = b.goto(page, "data:text/html,%3Ctitle%3Efresh%3C%2Ftitle%3E")?
+        assert b.evaluate_str(page, "typeof window.__boot")? == "undefined"
+
+        b.close_page(page)?
+    }
+}
+
 // Runs only with CDP_ENDPOINT=host:port pointing at a browser started with
 // --remote-debugging-port. Closing must leave that external browser running.
 test "live: connect_endpoint attaches to a running browser without owning it" {
