@@ -316,3 +316,60 @@ test "hover, scroll_into_view and select_option map DOM states" {
         assert sent[5] == "{\"id\":6,\"method\":\"Input.dispatchMouseEvent\",\"sessionId\":\"S1\",\"params\":{\"type\":\"mouseMoved\",\"x\":12.0,\"y\":34.0}}"
     }
 }
+
+test "create_context, new_page_in and dispose_context isolate targets and validate ids" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method("Target.createBrowserContext", "{\"browserContextId\":\"CTX1\"}")
+        m.on_method("Target.disposeBrowserContext", "{}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+
+        let ctx = b.create_context()?
+        assert ctx.id == "CTX1"
+        let page = b.new_page_in(ctx)?
+        assert page.target_id == "T1"
+        b.dispose_context(ctx)?
+
+        let empty_new: Result<Page, Error> = try b.new_page_in(BrowserContext { id: "" })
+        assert empty_new is .Err(Error.InvalidArgument { .. })
+        let empty_disp: Result<(), Error> = try b.dispose_context(BrowserContext { id: "" })
+        assert empty_disp is .Err(Error.InvalidArgument { .. })
+
+        let sent = b.client.sent_frames()
+        assert sent[0] == "{\"id\":1,\"method\":\"Target.createBrowserContext\",\"params\":{}}"
+        assert sent[1] == "{\"id\":2,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\",\"browserContextId\":\"CTX1\"}}"
+        assert sent[5] == "{\"id\":6,\"method\":\"Target.disposeBrowserContext\",\"params\":{\"browserContextId\":\"CTX1\"}}"
+    }
+}
+
+test "set_input_files queries DOM nodeId, encodes files, clears and handles missing nodes" {
+    provide { std.sys.Host } {
+        let m = page_mock()
+        m.on_method("DOM.getDocument", "{\"root\":{\"nodeId\":1}}")
+        m.on_method_once("DOM.querySelector", "{\"nodeId\":42}")
+        m.on_method_once("DOM.querySelector", "{\"nodeId\":0}")
+        m.on_method("DOM.setFileInputFiles", "{}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"boolean\",\"value\":true}}")
+        m.on_method_once("Runtime.evaluate", "{\"result\":{\"type\":\"boolean\",\"value\":false}}")
+        let b = Browser.attach(Client.mock(move m))
+        defer close_for_test(move b)
+        let page = b.new_page()?
+
+        let empty_sel: Result<(), Error> = try b.set_input_files(page, "  ", [])
+        assert empty_sel is .Err(Error.InvalidArgument { .. })
+
+        let paths: Vec<str> = ["/tmp/a.txt", "/tmp/b \"c\".txt"]
+        b.set_input_files(page, "input[type=file]", paths)?
+        let missing: Result<(), Error> = try b.set_input_files(page, "#missing", ["/tmp/a.txt"])
+        assert missing is .Err(Error.ElementNotFound { .. })
+
+        b.set_input_files(page, "input[type=file]", [])?
+        let missing_clear: Result<(), Error> = try b.set_input_files(page, "#missing", [])
+        assert missing_clear is .Err(Error.ElementNotFound { .. })
+
+        let sent = b.client.sent_frames()
+        assert sent[6] == "{\"id\":7,\"method\":\"DOM.setFileInputFiles\",\"sessionId\":\"S1\",\"params\":{\"nodeId\":42,\"files\":[\"/tmp/a.txt\",\"/tmp/b \\\"c\\\".txt\"]}}"
+        assert sent[9].contains("el.value = ''")
+    }
+}

@@ -19,6 +19,14 @@ pub struct Page {
     pub session_id: str,
 }
 
+/// Handle to an isolated incognito browser context created by `Target.createBrowserContext`.
+/// Cookies, storage, and cache inside a context stay separate from the default context and from
+/// other contexts until `dispose_context` closes it.
+@derive(Eq, Show)
+pub struct BrowserContext {
+    pub id: str,
+}
+
 /// Session id as the optional filter `Client` methods take.
 pub fn Page.session(p: Page) -> Option<str> {
     .Some(p.session_id.clone())
@@ -278,15 +286,17 @@ pub fn Browser.version(mut b: Browser) -> BrowserVersion needs {
     decode_json<BrowserVersion>(raw)?
 }
 
-/// Opens a new `about:blank` tab, attaches a flat session, and enables the `Page` and `Runtime`
-/// domains on it.
-pub fn Browser.new_page(mut b: Browser) -> Page needs {
+priv fn create_page_in(mut b: Browser, context_id: Option<str>) -> Page needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Random,
 } fails { Error } {
-    let created = b.client.call("Target.createTarget", "{\"url\":\"about:blank\"}", .None)?
+    let target_params = match context_id {
+        .Some(cid) => "{\"url\":\"about:blank\",\"browserContextId\":${json_quote(cid)}}",
+        .None => "{\"url\":\"about:blank\"}",
+    }
+    let created = b.client.call("Target.createTarget", target_params, .None)?
     let target_id = jstr(std.json.Cursor.new(created), "targetId")?
     let attach_params = "{\"targetId\":${json_quote(target_id)},\"flatten\":true}"
     let attached = b.client.call("Target.attachToTarget", attach_params, .None)?
@@ -295,6 +305,57 @@ pub fn Browser.new_page(mut b: Browser) -> Page needs {
     let _ = b.client.call("Page.enable", "", page.session())?
     let _ = b.client.call("Runtime.enable", "", page.session())?
     page
+}
+
+/// Opens a new `about:blank` tab, attaches a flat session, and enables the `Page` and `Runtime`
+/// domains on it.
+pub fn Browser.new_page(mut b: Browser) -> Page needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    create_page_in(mut b, .None)?
+}
+
+/// Creates an isolated browser context (separate cookies, storage, and cache) within the same
+/// browser process. Release it with `dispose_context` when finished.
+pub fn Browser.create_context(mut b: Browser) -> BrowserContext needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let raw = b.client.call("Target.createBrowserContext", "{}", .None)?
+    BrowserContext { id: jstr(std.json.Cursor.new(raw), "browserContextId")? }
+}
+
+/// Opens a new `about:blank` tab inside `ctx`, attaches a flat session, and enables `Page` and
+/// `Runtime`.
+pub fn Browser.new_page_in(mut b: Browser, ctx: BrowserContext) -> Page needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if ctx.id.is_empty() {
+        fail Error.InvalidArgument { msg: "browser context id cannot be empty" }
+    }
+    create_page_in(mut b, .Some(ctx.id.clone()))?
+}
+
+/// Disposes an isolated browser context and closes all targets inside it.
+pub fn Browser.dispose_context(mut b: Browser, ctx: BrowserContext) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if ctx.id.is_empty() {
+        fail Error.InvalidArgument { msg: "browser context id cannot be empty" }
+    }
+    let params = "{\"browserContextId\":${json_quote(ctx.id)}}"
+    let _ = b.client.call("Target.disposeBrowserContext", params, .None)?
 }
 
 /// Closes a tab.
@@ -687,6 +748,47 @@ pub fn Browser.select_option(mut b: Browser, page: Page, selector: str, value: s
         fail Error.InvalidArgument { msg: "element matching '$selector' is not a <select>" }
     }
     fail Error.InvalidArgument { msg: "option value '$value' not found in '$selector'" }
+}
+
+/// Sets the selected files on an `<input type="file">` element via `DOM.setFileInputFiles`.
+/// Pass an empty list to clear any previously selected files (`el.value = ""` with `input` and
+/// `change` events, because Chromium's `DOM.setFileInputFiles` leaves the existing selection when
+/// given an empty array).
+pub fn Browser.set_input_files(mut b: Browser, page: Page, selector: str, files: Vec<str>) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if selector.trim().is_empty() {
+        fail Error.InvalidArgument { msg: "selector cannot be empty" }
+    }
+    if files.is_empty() {
+        let js = "(() => { const el = document.querySelector(${json_quote(selector)}); if (!el) return false; el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; })()"
+        if !b.evaluate_bool(page, js)? {
+            fail Error.ElementNotFound { selector: selector.clone() }
+        }
+        return
+    }
+    let doc_raw = b.client.call("DOM.getDocument", "{\"depth\":1}", page.session())?
+    let root = jfield(std.json.Cursor.new(doc_raw), "root")?
+    let root_id = (jopt_u64(root, "nodeId")?) ?? 0u64
+    if root_id == 0u64 {
+        fail Error.Json { msg: "DOM.getDocument response missing root.nodeId" }
+    }
+    let q_params = "{\"nodeId\":$root_id,\"selector\":${json_quote(selector)}}"
+    let q_raw = b.client.call("DOM.querySelector", q_params, page.session())?
+    let node_id = (jopt_u64(std.json.Cursor.new(q_raw), "nodeId")?) ?? 0u64
+    if node_id == 0u64 {
+        fail Error.ElementNotFound { selector: selector.clone() }
+    }
+    let params = "{\"nodeId\":$node_id,\"files\":["
+    for i in 0..files.len() {
+        if i > 0u64 { params.push(",") }
+        params.push(json_quote(files[i]))
+    }
+    params.push("]}")
+    let _ = b.client.call("DOM.setFileInputFiles", params, page.session())?
 }
 
 /// Focuses the first element matching `selector` and inserts `text` as if typed or pasted.
