@@ -1,8 +1,22 @@
-# blood-cdp
+<p align="center">
+  <img alt="blood-cdp v0.2.0: Drive Chrome from Blood over one WebSocket" src="docs/assets/banner.png" width="100%">
+</p>
 
-[![CI](https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml/badge.svg)](https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/ohmymex/blood-cdp/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-b0122d"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-57606a"></a>
+</p>
 
-Drive Chrome, Chromium, Edge, or Brave from [Blood](https://blood-lang.org) over the Chrome DevTools Protocol: launch a headless browser, open pages, run JavaScript, click and type with real input events, and capture screenshots or PDFs.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#api">API</a> ·
+  <a href="#testing-without-a-browser">Testing</a> ·
+  <a href="#development">Development</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+Drive Chrome, Chromium, Edge, or Brave from [Blood](https://blood-lang.org) over the Chrome DevTools Protocol: launch a headless browser, open pages, run JavaScript, click and type with real input events, capture network responses, and save screenshots or PDFs.
 
 Written in Blood on top of the standard `http` package's RFC 6455 WebSocket client. The package declares no FFI.
 
