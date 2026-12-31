@@ -330,6 +330,40 @@ test "live: loopback HTTP headers, blocking, body, contexts and file upload" {
     }
 }
 
+// Runs only with CDP_LIVE=1 because it launches a real Chromium-based browser.
+test "live: Fetch interception fulfills mock response and fails aborted request" {
+    provide { cdp.Host } {
+        if std.sys.Env.var("CDP_LIVE") is .None { return }
+        let b = Browser.launch(live_options())?
+        defer live_close(move b)
+        let page = b.new_page()?
+
+        let _ = b.goto(page, "data:text/html,%3Ctitle%3Efetch%3C%2Ftitle%3E")?
+        let patterns: Vec<RequestPattern> = [
+            RequestPattern { url_pattern: "https://mock.blood-cdp.invalid/*", request_stage: .Some("Request") },
+        ]
+        b.enable_fetch(page, patterns)?
+
+        let _ = b.evaluate(page, "setTimeout(() => { fetch('https://mock.blood-cdp.invalid/data').then(r => r.text()).then(t => { window.__mock = t; }); }, 0)")?
+        let paused = b.wait_paused_request(page, "/data", 5_000u64)?
+        assert paused.method == "GET"
+        let hdrs: Vec<HttpHeader> = [
+            HttpHeader { name: "Content-Type", value: "application/json" },
+            HttpHeader { name: "Access-Control-Allow-Origin", value: "*" },
+        ]
+        b.fulfill_request(page, paused.request_id, FulfillResponse { status: 200u64, headers: hdrs, body: std.bytes.of_str("{\"mocked\":true}") })?
+        assert b.wait_for_function(page, "window.__mock", 5_000u64)? == "\"{\\\"mocked\\\":true}\""
+
+        let _ = b.evaluate(page, "setTimeout(() => { fetch('https://mock.blood-cdp.invalid/fail').catch(() => { window.__failed = true; }); }, 0)")?
+        let paused_fail = b.wait_paused_request(page, "/fail", 5_000u64)?
+        b.fail_request(page, paused_fail.request_id, "Failed")?
+        assert b.wait_for_function(page, "window.__failed", 5_000u64)? == "true"
+
+        b.disable_fetch(page)?
+        b.close_page(page)?
+    }
+}
+
 // Runs only with CDP_ENDPOINT=host:port pointing at a browser started with
 // --remote-debugging-port. Closing must leave that external browser running.
 test "live: connect_endpoint attaches to a running browser without owning it" {

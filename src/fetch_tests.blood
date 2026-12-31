@@ -1,0 +1,91 @@
+namespace cdp
+
+priv fn fetch_close(move b: Browser) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Process,
+    std.sys.Fs,
+} {
+    let res = try Browser.close(move b)
+    assert res.is_ok()
+}
+
+priv fn fetch_mock() -> MockTransport {
+    let m = MockTransport.new()
+    m.on_method("Target.createTarget", "{\"targetId\":\"T1\"}")
+    m.on_method("Target.attachToTarget", "{\"sessionId\":\"S1\"}")
+    m.on_method("Page.enable", "{}")
+    m.on_method("Runtime.enable", "{}")
+    m
+}
+
+test "parse_paused_request decodes request details, headers and optional status" {
+    let raw = "{\"requestId\":\"I1\",\"frameId\":\"F1\",\"resourceType\":\"Fetch\",\"responseStatusCode\":201,\"request\":{\"url\":\"https://api.example.com/items\",\"method\":\"POST\",\"headers\":{\"Content-Type\":\"application/json\"}}}"
+    let p = parse_paused_request(raw)?
+    assert p.request_id == "I1"
+    assert p.url == "https://api.example.com/items"
+    assert p.method == "POST"
+    assert p.resource_type == "Fetch"
+    assert p.frame_id == .Some("F1")
+    assert p.response_status_code == .Some(201u64)
+    assert p.headers.len() == 1u64
+    assert p.headers[0].name == "Content-Type"
+
+    let bad: Result<PausedRequest, Error> = try parse_paused_request("{\"requestId\":\"I2\"}")
+    assert bad is .Err(Error.Json { .. })
+}
+
+test "fetch enable, wait, continue, fulfill, fail and disable encode CDP frames and validate" {
+    provide { std.sys.Host } {
+        let m = fetch_mock()
+        m.on_method("Fetch.enable", "{}")
+        m.on_method("Fetch.disable", "{}")
+        m.on_method("Fetch.continueRequest", "{}")
+        m.on_method("Fetch.fulfillRequest", "{}")
+        m.on_method("Fetch.failRequest", "{}")
+        m.push_incoming("{\"method\":\"Fetch.requestPaused\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"I0\",\"request\":{\"url\":\"https://cdn.example.com/a.js\",\"method\":\"GET\"}}}")
+        m.push_incoming("{\"method\":\"Fetch.requestPaused\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"I1\",\"request\":{\"url\":\"https://api.example.com/item\",\"method\":\"GET\"}}}")
+        let b = Browser.attach(Client.mock(move m))
+        defer fetch_close(move b)
+        let page = b.new_page()?
+
+        let patterns: Vec<RequestPattern> = [
+            RequestPattern { url_pattern: "*api*", resource_type: .Some("Fetch"), request_stage: .Some("Request") },
+        ]
+        b.enable_fetch(page, patterns)?
+        b.enable_fetch(page, [])?
+
+        let hit = b.wait_paused_request(page, "/item", 500u64)?
+        assert hit.request_id == "I1"
+        assert b.client.buffered_events() == 1u64
+        let rest = b.drain_paused_requests(page)?
+        assert rest.len() == 1u64
+        assert rest[0].request_id == "I0"
+
+        let cont_headers: Vec<HttpHeader> = [HttpHeader { name: "X-Added", value: "1" }]
+        b.continue_request(page, "I1", ContinueRequestOptions { method: .Some("POST"), headers: cont_headers })?
+
+        let resp_headers: Vec<HttpHeader> = [HttpHeader { name: "Content-Type", value: "application/json" }]
+        b.fulfill_request(page, "I1", FulfillResponse { status: 200u64, status_text: .Some("OK"), headers: resp_headers, body: std.bytes.of_str("hello") })?
+
+        let bad_status: Result<(), Error> = try b.fulfill_request(page, "I1", FulfillResponse { status: 99u64 })
+        assert bad_status is .Err(Error.InvalidArgument { .. })
+        let bad_req: Result<(), Error> = try b.continue_request(page, "", ContinueRequestOptions {})
+        assert bad_req is .Err(Error.InvalidArgument { .. })
+        let bad_reason: Result<(), Error> = try b.fail_request(page, "I1", " ")
+        assert bad_reason is .Err(Error.InvalidArgument { .. })
+
+        b.fail_request(page, "I1", "BlockedByClient")?
+        b.disable_fetch(page)?
+
+        let sent = b.client.sent_frames()
+        assert sent[4] == "{\"id\":5,\"method\":\"Fetch.enable\",\"sessionId\":\"S1\",\"params\":{\"handleAuthRequests\":false,\"patterns\":[{\"urlPattern\":\"*api*\",\"resourceType\":\"Fetch\",\"requestStage\":\"Request\"}]}}"
+        assert sent[5] == "{\"id\":6,\"method\":\"Fetch.enable\",\"sessionId\":\"S1\",\"params\":{\"handleAuthRequests\":false}}"
+        assert sent[6] == "{\"id\":7,\"method\":\"Fetch.continueRequest\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"I1\",\"method\":\"POST\",\"headers\":[{\"name\":\"X-Added\",\"value\":\"1\"}]}}"
+        assert sent[7] == "{\"id\":8,\"method\":\"Fetch.fulfillRequest\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"I1\",\"responseCode\":200,\"responsePhrase\":\"OK\",\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":\"application/json\"}],\"body\":\"aGVsbG8=\"}}"
+        assert sent[8] == "{\"id\":9,\"method\":\"Fetch.failRequest\",\"sessionId\":\"S1\",\"params\":{\"requestId\":\"I1\",\"errorReason\":\"BlockedByClient\"}}"
+        assert sent[9] == "{\"id\":10,\"method\":\"Fetch.disable\",\"sessionId\":\"S1\",\"params\":{}}"
+    }
+}

@@ -1,0 +1,233 @@
+namespace cdp
+
+/// Pattern passed to `Fetch.enable`. `url_pattern` accepts CDP wildcards (`*` and `?`).
+@derive(Eq, Show)
+pub struct RequestPattern {
+    pub url_pattern: str = "*",
+    pub resource_type: Option<str> = .None,
+    pub request_stage: Option<str> = .None,
+}
+
+/// Decoded `Fetch.requestPaused` event payload.
+@derive(Eq, Show)
+pub struct PausedRequest {
+    pub request_id: str,
+    pub url: str,
+    pub method: str = "",
+    pub resource_type: str = "",
+    pub headers: Vec<HttpHeader> = [],
+    pub frame_id: Option<str> = .None,
+    pub response_status_code: Option<u64> = .None,
+}
+
+/// Overrides applied when resuming a paused request via `Fetch.continueRequest`.
+@derive(Eq, Show)
+pub struct ContinueRequestOptions {
+    pub url: Option<str> = .None,
+    pub method: Option<str> = .None,
+    pub headers: Vec<HttpHeader> = [],
+}
+
+/// Synthetic response sent to `Fetch.fulfillRequest`. `body` is Base64-encoded automatically.
+@derive(Eq, Show)
+pub struct FulfillResponse {
+    pub status: u64 = 200u64,
+    pub status_text: Option<str> = .None,
+    pub headers: Vec<HttpHeader> = [],
+    pub body: Vec<u8> = [],
+}
+
+priv fn push_header_entries(mut out: str, headers: Vec<HttpHeader>) fails { Error } {
+    out.push("[")
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if h.name.trim().is_empty() {
+            fail Error.InvalidArgument { msg: "header name cannot be empty" }
+        }
+        if i > 0u64 { out.push(",") }
+        out.push("{\"name\":${json_quote(h.name)},\"value\":${json_quote(h.value)}}")
+    }
+    out.push("]")
+}
+
+/// Enables the `Fetch` domain so matching requests pause and emit `Fetch.requestPaused`.
+/// Pass an empty `patterns` list to pause every request. Call `disable_fetch` when done so
+/// subsequent navigations do not stall waiting for handlers.
+pub fn Browser.enable_fetch(mut b: Browser, page: Page, patterns: Vec<RequestPattern>) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let params = "{\"handleAuthRequests\":false"
+    if !patterns.is_empty() {
+        params.push(",\"patterns\":[")
+        for i in 0..patterns.len() {
+            let p = patterns[i]
+            if i > 0u64 { params.push(",") }
+            params.push("{\"urlPattern\":${json_quote(p.url_pattern)}")
+            if p.resource_type is .Some(rt) {
+                params.push(",\"resourceType\":${json_quote(rt)}")
+            }
+            if p.request_stage is .Some(stage) {
+                params.push(",\"requestStage\":${json_quote(stage)}")
+            }
+            params.push("}")
+        }
+        params.push("]")
+    }
+    params.push("}")
+    let _ = b.client.call("Fetch.enable", params, page.session())?
+}
+
+/// Disables the `Fetch` domain on `page`.
+pub fn Browser.disable_fetch(mut b: Browser, page: Page) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let _ = b.client.call("Fetch.disable", "{}", page.session())?
+}
+
+/// Parses the `params` JSON of a `Fetch.requestPaused` event.
+pub fn parse_paused_request(params_json: str) -> PausedRequest fails { Error } {
+    let root = std.json.Cursor.new(params_json)
+    let req = jfield(root, "request")?
+    let headers = match jopt_field(req, "headers")? {
+        .Some(hc) => parse_headers(hc)?,
+        .None => [],
+    }
+    PausedRequest {
+        request_id: jstr(root, "requestId")?,
+        url: jstr(req, "url")?,
+        method: (jopt_str(req, "method")?) ?? "",
+        resource_type: (jopt_str(root, "resourceType")?) ?? "",
+        headers,
+        frame_id: jopt_str(root, "frameId")?,
+        response_status_code: jopt_u64(root, "responseStatusCode")?,
+    }
+}
+
+priv fn paused_matches_url(params_json: str, url_contains: str) -> bool fails { Error } {
+    if url_contains.is_empty() { return true }
+    let root = std.json.Cursor.new(params_json)
+    let req = jfield(root, "request")?
+    jstr(req, "url")?.contains(url_contains)
+}
+
+/// Waits up to `timeout_ms` for a `Fetch.requestPaused` event whose URL contains `url_contains`
+/// (`""` matches any paused request). Non-matching events stay buffered.
+///
+/// Trigger intercepted requests asynchronously (for example via `click` or `setTimeout`), because
+/// awaiting `fetch()` directly inside `evaluate` blocks the command reply until you call
+/// `continue_request`, `fulfill_request`, or `fail_request`.
+pub fn Browser.wait_paused_request(mut b: Browser, page: Page, url_contains: str, timeout_ms: u64) -> PausedRequest needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    let ev = b.client.wait_event_matching("Fetch.requestPaused", page.session(), timeout_ms) { ev =>
+        paused_matches_url(ev.params_json, url_contains)?
+    }?
+    parse_paused_request(ev.params_json)?
+}
+
+/// Drains and parses every buffered `Fetch.requestPaused` event for `page`, oldest first.
+pub fn Browser.drain_paused_requests(mut b: Browser, page: Page) -> Vec<PausedRequest> fails { Error } {
+    let events = b.client.drain_events("Fetch.requestPaused", page.session())
+    let out: Vec<PausedRequest> = []
+    for ev in events {
+        out.push(parse_paused_request(ev.params_json)?)
+    }
+    out
+}
+
+/// Resumes a paused request via `Fetch.continueRequest` with optional URL, method, or header
+/// overrides.
+pub fn Browser.continue_request(
+    mut b: Browser,
+    page: Page,
+    request_id: str,
+    opts: ContinueRequestOptions,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if request_id.is_empty() {
+        fail Error.InvalidArgument { msg: "request_id cannot be empty" }
+    }
+    let params = "{\"requestId\":${json_quote(request_id)}"
+    if opts.url is .Some(u) {
+        params.push(",\"url\":${json_quote(u)}")
+    }
+    if opts.method is .Some(m) {
+        params.push(",\"method\":${json_quote(m)}")
+    }
+    if !opts.headers.is_empty() {
+        params.push(",\"headers\":")
+        push_header_entries(mut params, opts.headers)?
+    }
+    params.push("}")
+    let _ = b.client.call("Fetch.continueRequest", params, page.session())?
+}
+
+/// Replies directly to a paused request via `Fetch.fulfillRequest`, Base64-encoding `resp.body`.
+pub fn Browser.fulfill_request(
+    mut b: Browser,
+    page: Page,
+    request_id: str,
+    resp: FulfillResponse,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if request_id.is_empty() {
+        fail Error.InvalidArgument { msg: "request_id cannot be empty" }
+    }
+    if resp.status < 100u64 || resp.status > 599u64 {
+        fail Error.InvalidArgument { msg: "HTTP status must be in 100..=599" }
+    }
+    let params = "{\"requestId\":${json_quote(request_id)},\"responseCode\":${resp.status}"
+    if resp.status_text is .Some(phrase) {
+        params.push(",\"responsePhrase\":${json_quote(phrase)}")
+    }
+    if !resp.headers.is_empty() {
+        params.push(",\"responseHeaders\":")
+        push_header_entries(mut params, resp.headers)?
+    }
+    if !resp.body.is_empty() {
+        let encoded = std.enc.base64_str(resp.body, .Standard)
+        params.push(",\"body\":${json_quote(encoded)}")
+    }
+    params.push("}")
+    let _ = b.client.call("Fetch.fulfillRequest", params, page.session())?
+}
+
+/// Aborts a paused request via `Fetch.failRequest` (for example `"Failed"`, `"Aborted"`,
+/// `"BlockedByClient"`, or `"ConnectionRefused"`).
+pub fn Browser.fail_request(
+    mut b: Browser,
+    page: Page,
+    request_id: str,
+    error_reason: str,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Error } {
+    if request_id.is_empty() {
+        fail Error.InvalidArgument { msg: "request_id cannot be empty" }
+    }
+    if error_reason.trim().is_empty() {
+        fail Error.InvalidArgument { msg: "error_reason cannot be empty" }
+    }
+    let params = "{\"requestId\":${json_quote(request_id)},\"errorReason\":${json_quote(error_reason)}}"
+    let _ = b.client.call("Fetch.failRequest", params, page.session())?
+}
