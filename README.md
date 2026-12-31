@@ -1,10 +1,10 @@
 <p align="center">
-  <img alt="blood-cdp v0.2.0: Drive Chrome from Blood over one WebSocket" src="docs/assets/banner.png" width="100%">
+  <img alt="blood-cdp: Drive Chrome from Blood over one WebSocket" src="docs/assets/banner.png" width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ohmymex/blood-cdp/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/ohmymex/blood-cdp/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-b0122d"></a>
+  <a href="https://github.com/ohmymex/blood-cdp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ohmymex/blood-cdp?color=b0122d&amp;label=release"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-57606a"></a>
 </p>
 

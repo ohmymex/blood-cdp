@@ -56,22 +56,11 @@ HTML = r"""<!doctype html>
     gap: 18px;
   }
   .title {
-    font-size: 76px;
+    font-size: 80px;
     font-weight: 800;
     letter-spacing: -0.045em;
     line-height: 0.96;
     color: #ffffff;
-  }
-  .ver {
-    padding: 7px 14px;
-    border-radius: 6px;
-    background: #0d1117;
-    border: 2px solid #2b0910;
-    color: #ff6b7c;
-    font-size: 17px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    margin-top: 8px;
   }
   .sub {
     font-size: 20px;
@@ -111,7 +100,6 @@ HTML = r"""<!doctype html>
     <div class="eyebrow">ohmymex / blood-cdp</div>
     <div class="title-row">
       <div class="title">blood-cdp</div>
-      <div class="ver">v0.2.0</div>
     </div>
     <div class="sub">Drive Chrome from Blood over one WebSocket</div>
     <div class="meta">
