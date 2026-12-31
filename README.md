@@ -61,7 +61,7 @@ fn run(mut b: cdp.Browser) needs {
 Requires Blood `0.0.26` and a Chromium-based browser.
 
 ```sh
-blood pkg add github:ohmymex/blood-cdp@v0.2.0 --name cdp
+blood pkg add github:ohmymex/blood-cdp@v0.3.0 --name cdp
 ```
 
 `--name cdp` is required because Blood derives the package name from the repository name, and `blood-cdp` is not a valid package name.
@@ -80,6 +80,7 @@ Provide `cdp.Host` (std host layers plus DNS lookup) once at your program root o
 | `Browser.connect_endpoint("127.0.0.1:9222")` | Attaches to a browser you started yourself; `close` leaves it running |
 | `Browser.connect(ws_url, DialOptions)` | Attaches to a known `ws://.../devtools/browser/<id>` URL |
 | `b.new_page()` / `b.close_page(page)` | Creates a tab and attaches a flat session with `Page` and `Runtime` enabled |
+| `b.create_context()` / `b.new_page_in(ctx)` / `b.dispose_context(ctx)` | Isolated incognito browser contexts (separate cookies, storage, and cache) in one browser |
 | `b.goto(page, url)` / `b.goto_with(page, url, NavigateOptions)` | Navigates and waits for `load`, `DOMContentLoaded`, or nothing |
 | `b.reload(page)` | Reloads and waits for `load` |
 | `b.evaluate(page, js)` | Runs JavaScript (awaiting promises) and returns the value as JSON text |
@@ -91,10 +92,12 @@ Provide `cdp.Host` (std host layers plus DNS lookup) once at your program root o
 | `b.text_of` / `b.texts_of` / `b.attribute` | Reads `innerText` or an attribute |
 | `b.click(page, css)` / `b.hover(page, css)` / `b.scroll_into_view(page, css)` | Scrolls the element into view and sends trusted mouse events |
 | `b.type_text(page, css, text)` / `b.press_key(page, "Enter")` / `b.select_option(page, css, value)` | Focuses and inserts text; sends key down and up; selects `<option>` with `input`/`change` events |
+| `b.set_input_files(page, css, paths)` | Sets files on `<input type="file">`, or clears the selection when given `[]` |
 | `b.screenshot` / `b.save_screenshot` | PNG, JPEG, or WebP; `full_page: true` clips to the full content size |
 | `b.pdf` / `b.save_pdf` | `Page.printToPDF` (headless only) |
 | `b.set_viewport` / `b.set_user_agent` | Device metrics and user agent overrides |
 | `b.enable_network` / `b.wait_response` / `b.wait_loading_finished` / `b.response_body` | Captures `Network.responseReceived`, waits for completion, and decodes text or Base64 bodies |
+| `b.enable_fetch` / `b.wait_paused_request` / `b.continue_request` / `b.fulfill_request` / `b.fail_request` | Intercepts, overrides, mocks (Base64 body), or aborts requests via `Fetch` |
 | `b.drain_responses` / `b.set_extra_headers` / `b.block_urls` | Drains buffered responses, sends extra headers, and blocks URL wildcard patterns |
 | `b.cookies` / `b.set_cookie` / `b.delete_cookie` / `b.clear_cookies` | Cookie inspection, creation, deletion, and clearing |
 | `b.wait_dialog` / `b.handle_dialog` | Handles `alert`, `confirm`, `prompt`, and `beforeunload` dialogs |
@@ -145,8 +148,8 @@ Also available: `on_method_once`, `on_method_error`, `on_method_with_event` (for
 ## Development
 
 ```sh
-blood check && blood lint && blood test     # 44 tests; 38 run offline
-CDP_LIVE=1 blood test                       # also runs the 5 tests that launch a real browser
+blood check && blood lint && blood test     # 50 tests; 42 run offline
+CDP_LIVE=1 blood test                       # also runs the 7 tests that launch a real browser
 CDP_ENDPOINT=127.0.0.1:9222 blood test src/live_tests.blood -k connect_endpoint
 blood build cdp_scrape.main -o ./examples/scrape/demo
 ./examples/scrape/demo https://example.com/ shot.png
@@ -164,10 +167,20 @@ On Linux hosts where Chrome's sandbox cannot start (Ubuntu 24.04 CI runners, man
 - `goto` drops buffered lifecycle events for the page before navigating, so a stale `load` event from an earlier page cannot end the wait early.
 - `wait_for_selector` polls with `setTimeout` inside the page, so the library needs no host sleep or task runtime.
 
+## Using with blood-browser
+
+You can also attach `blood-cdp` to [context-dot-dev/blood-browser](https://github.com/context-dot-dev/blood-browser) instead of Chromium:
+
+```sh
+blood-browser serve --cdp --host 127.0.0.1 --port 9222
+```
+
+Then connect with `Browser.connect_endpoint("127.0.0.1:9222")`. Checked against `blood-browser 0.1.14` across 21 basic calls (`version`, `new_page`, `goto`, `title`, `wait_for_selector`, `type_text`, `click`, `text_of`, `screenshot`, `pdf`, `set_viewport`, `set_cookie`, `enable_network`, `set_extra_headers`, `add_init_script`/`remove_init_script`, `create_context`/`dispose_context`, `enable_fetch`/`disable_fetch`, `close_page`). `set_input_files`, `wait_dialog`, `Fetch.fulfillRequest`, and full HTTP traffic on `blood-browser` were not exercised in that probe.
+
 ## Limitations
 
-- Chromium-based browsers only. Firefox's WebDriver BiDi is a different protocol.
-- No helpers yet for request interception (`Fetch` domain), file uploads, `BrowserContext` isolation, or iframe sessions; use `b.call_page` for those.
+- Chromium-based browsers and CDP-compatible servers only. Firefox's WebDriver BiDi is a different protocol.
+- No helpers yet for `RemoteObject` element handles or cross-origin iframe sessions; use `b.call_page` for those.
 - Run locally on macOS (arm64) with Chrome 159. CI is set up for `ubuntu-24.04` (x86-64) and `macos-15`. Windows is untested.
 - Blood's TLS stack is pre-alpha and unaudited. Local `ws://127.0.0.1` connections from `launch` do not use it; `wss://` endpoints and `connect_endpoint` over `https://` do.
 

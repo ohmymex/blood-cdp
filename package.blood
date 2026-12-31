@@ -1,6 +1,6 @@
 Package {
     name: "cdp"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]

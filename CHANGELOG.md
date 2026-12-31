@@ -4,6 +4,17 @@ Notable changes to blood-cdp. The format follows [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+
+- Isolated `BrowserContext` helpers: `create_context`, `new_page_in`, and `dispose_context` (#6).
+- `set_input_files` for `<input type="file">`, using `DOM.setFileInputFiles` for non-empty paths and clearing via `el.value = ''` with `input`/`change` events because Chromium 159 leaves the selection intact on `files: []` (#6).
+- Pure-Blood loopback HTTP server live test covering extra headers, URL blocking, HTTP JSON/binary `response_body`, context cookie isolation, and file upload/clear (#6).
+- `Fetch` domain interception helpers in `src/fetch.blood`: `RequestPattern`, `PausedRequest`, `ContinueRequestOptions`, `FulfillResponse`, `enable_fetch`, `disable_fetch`, `wait_paused_request`, `drain_paused_requests`, `continue_request`, `fulfill_request` (Base64-encoding `body`), and `fail_request` (#7).
+- Custom versionless README hero banner (`docs/assets/banner.py`, `docs/assets/banner.png`), dynamic release badge, and anchor links (#5).
+- Verified `Browser.connect_endpoint` against `context-dot-dev/blood-browser 0.1.14` (`serve --cdp`), passing a 21-operation smoke probe (`version`, `new_page`, `goto`, `title`, `wait_for_selector`, `type_text`, `click`, `text_of`, `screenshot`, `pdf`, `set_viewport`, `set_cookie`, `enable_network`, `set_extra_headers`, `add_init_script`/`remove_init_script`, `create_context`/`dispose_context`, `enable_fetch`/`disable_fetch`, `close_page`).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
@@ -26,6 +37,7 @@ Notable changes to blood-cdp. The format follows [Keep a Changelog](https://keep
 - `Client` with event buffering, `wait_event`, `drain_events`, and `poll_events`.
 - `MockTransport` for tests that run without a browser.
 
-[Unreleased]: https://github.com/ohmymex/blood-cdp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/ohmymex/blood-cdp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ohmymex/blood-cdp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/ohmymex/blood-cdp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ohmymex/blood-cdp/releases/tag/v0.1.0
